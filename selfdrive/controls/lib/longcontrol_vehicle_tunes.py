@@ -1,3 +1,4 @@
+import os
 import numpy as np
 
 from opendbc.car.gm.values import CAR, GMFlags
@@ -141,6 +142,10 @@ class LongControlVehicleTuning:
       getattr(CP, "carFingerprint", None) in (CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET_SILVERADO_CC) and
       not CP.enableGasInterceptorDEPRECATED
     )
+    self.follow_law_force = None
+    self.follow_law_full_bypass = False
+    self._follow_law_on = False
+    self._follow_law_frame = 0
     self.is_toyota_sienna = bool(
       CP.brand == "toyota" and
       str(getattr(CP, "carFingerprint", "")) in (
@@ -348,10 +353,28 @@ class LongControlVehicleTuning:
     self.gm_truck_filtered_a_target += alpha * (float(a_target) - self.gm_truck_filtered_a_target)
     return self.gm_truck_filtered_a_target
 
+  def follow_law_bypass(self, leads):
+    """True while the own follow law (flag file, see longitudinal_planner.py) is on and a lead is present."""
+    if self.follow_law_force is None:
+      self._follow_law_frame += 1
+      if self._follow_law_frame % 100 == 1:
+        self._follow_law_on = os.path.exists("/data/follow_law_on")
+      on = self._follow_law_on
+    else:
+      on = bool(self.follow_law_force)
+    return on and any(bool(getattr(lead, "status", False)) for lead in (leads or ()))
+
   def shape_toyota_sienna_accel_target(self, a_target, v_ego, should_stop, leads=None):
     """Smooth Sienna lead braking only while there is still comfortable stopping room."""
     if not self.is_toyota_sienna or should_stop:
       self.toyota_sienna_target_filter_initialized = False
+      return a_target
+
+    # With the own follow law a low-pass on a positive target only delays pulling away behind a lead
+    # (the law already limits how fast its output rises). Braking keeps the stock smoothing below.
+    if self.follow_law_bypass(leads) and (a_target > 0.0 or self.follow_law_full_bypass):
+      self.toyota_sienna_filtered_a_target = float(a_target)
+      self.toyota_sienna_target_filter_initialized = True
       return a_target
 
     comfort_lead = None
@@ -430,6 +453,9 @@ class LongControlVehicleTuning:
       v_ego >= TOYOTA_SIENNA_LEAD_DEPARTURE_MAX_SPEED or
       not leads
     ):
+      return a_target
+
+    if self.follow_law_bypass(leads):
       return a_target
 
     departing_lead = next((

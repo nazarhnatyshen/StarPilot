@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import json
 import math
+import os
 import numpy as np
 import time
 import cereal.messaging as messaging
@@ -18,6 +20,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import STOP_
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_follow_window
 from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
+from openpilot.selfdrive.controls.lib.follow_law import LeadFollow
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
   get_planner_v_ego,
@@ -566,8 +569,30 @@ def get_accel_from_plan(speeds, accels, action_t=DT_MDL, vEgoStopping=0.05):
   return a_target, should_stop
 
 
+# Own lead-following law (selfdrive/controls/lib/follow_law.py). Off unless the flag file exists, so the stock
+# behaviour is untouched by default; an optional JSON file overrides its parameters without a restart.
+FOLLOW_LAW_FLAG = "/data/follow_law_on"
+FOLLOW_LAW_PARAMS = "/data/follow_law.json"
+FOLLOW_LAW_CRUISE_GAIN = 0.6        # 1/s, acceleration toward the set speed while a lead is present
+FOLLOW_LAW_CRUISE_MIN = -1.2        # m/s2, strongest braking for the set speed from the simple cruise bound
+FOLLOW_LAW_HANDOFF_JERK = 3.0       # m/s3, how fast acceleration may rise right after the law lets go
+FOLLOW_LAW_HANDOFF_TIME = 1.5       # s
+# A stop requested by the stock plan for another reason (light, sign, model) is handed back only when there is room
+# for it between us and the lead; with the lead close, the lead itself is what we stop behind.
+FOLLOW_LAW_HANDBACK_GAP = 15.0      # m
+FOLLOW_LAW_HANDBACK_T = 1.5         # s
+
+
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
+    self.follow_law = LeadFollow(dt=dt)
+    self.follow_law_force = None      # tests / replay: True or False overrides the flag file
+    self.follow_law_on = False
+    self.follow_law_active = False
+    self._follow_law_check_t = -1e9
+    self._follow_law_params_mtime = None
+    self._follow_law_release_t = -1e9
+    self._follow_law_last_out = 0.0
     self.CP = CP
     self.mpc = LongitudinalMpc(dt=dt, hold_stopped_lead_position=use_stopped_lead_position(CP),
                               sync_model_lead_filters=use_model_lead_filter_sync(CP))
@@ -3190,8 +3215,77 @@ class LongitudinalPlanner:
       self.a_desired = min(self.a_desired, accord_stop_go_target)
       output_a_target = accord_stop_go_target
 
+    output_should_stop = bool(output_should_stop or vision_low_speed_stop_active)
+    output_a_target, output_should_stop = self._follow_law_step(
+      sm, now_t, scene_v_ego, v_cruise, accel_limits_turns[1], lead_control_active, experimental_mode,
+      bool(reset_state or force_slow_decel), float(output_a_target), output_should_stop, prev_output_a_target,
+    )
+
     self.output_a_target = output_a_target
-    self.output_should_stop = bool(output_should_stop or vision_low_speed_stop_active)
+    self.output_should_stop = bool(output_should_stop)
+
+  def _follow_law_enabled(self, now_t):
+    if self.follow_law_force is not None:
+      return bool(self.follow_law_force)
+    if now_t - self._follow_law_check_t > 1.0:
+      self._follow_law_check_t = now_t
+      try:
+        self.follow_law_on = os.path.exists(FOLLOW_LAW_FLAG)
+        mtime = os.path.getmtime(FOLLOW_LAW_PARAMS) if os.path.exists(FOLLOW_LAW_PARAMS) else None
+        if mtime != self._follow_law_params_mtime:
+          self._follow_law_params_mtime = mtime
+          overrides = {}
+          if mtime is not None:
+            with open(FOLLOW_LAW_PARAMS) as f:
+              overrides = {k: v for k, v in json.load(f).items() if k in self.follow_law.P}
+          fresh = LeadFollow(overrides, dt=self.dt)
+          self.follow_law.P = fresh.P
+      except Exception:
+        self.follow_law_on = False
+    return self.follow_law_on
+
+  def _follow_law_step(self, sm, now_t, v_ego, v_cruise, accel_max, lead_control_active, experimental_mode,
+                       inactive, stock_a, stock_stop, prev_a):
+    """Replace the stock reaction to a lead by the follow law. Returns (a_target, should_stop).
+    Without a lead, in Experimental mode, while a stop is being forced or when the law is switched off this
+    returns the stock values unchanged."""
+    plan = sm['starpilotPlan']
+    forced = bool(getattr(plan, 'forcingStop', False) or getattr(plan, 'redLight', False) or
+                  getattr(plan, 'stopSignConfirmed', False))
+    leads = []
+    if lead_control_active:
+      for lead in (self.lead_one, self.lead_two):
+        leads.append((float(lead.dRel), float(lead.vLead), float(lead.aLeadK)) if lead.status else None)
+    use = (
+      self._follow_law_enabled(now_t) and not experimental_mode and not inactive and not forced and
+      any(l is not None for l in leads) and
+      not (stock_stop and self.mpc.source not in ('lead0', 'lead1') and
+           float(self.lead_one.dRel) > max(FOLLOW_LAW_HANDBACK_GAP, FOLLOW_LAW_HANDBACK_T * v_ego))
+    )
+    if not use:
+      if self.follow_law_active:
+        self._follow_law_release_t = now_t
+      self.follow_law_active = False
+      self.follow_law.update(now_t, v_ego, [], 0.0, 0.0)
+      out = stock_a
+      # right after the law lets go, do not let the stock plan jump the acceleration up
+      if now_t - self._follow_law_release_t < FOLLOW_LAW_HANDOFF_TIME and not inactive:
+        out = min(out, self._follow_law_last_out + FOLLOW_LAW_HANDOFF_JERK * self.dt)
+      self._follow_law_last_out = out
+      return out, stock_stop
+
+    # acceleration allowed by the set speed (curves and speed limits arrive through v_cruise)
+    cruise_err = float(v_cruise) - v_ego
+    a_cap = min(accel_max, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN))
+    if self.mpc.source == 'cruise' and cruise_err < 1.0:
+      a_cap = min(a_cap, stock_a) if cruise_err > 0.0 else stock_a   # at or above the set speed the stock cruise plan decides
+    a, stop, _ = self.follow_law.update(now_t, v_ego, leads, float(plan.tFollow), float(accel_max),
+                                        a_cap=float(a_cap), a_prev=prev_a)
+    self.follow_law_active = True
+    self._follow_law_last_out = a
+    # keep the stock solver's state on the acceleration that is really commanded, so a later hand-back is smooth
+    self.a_desired = float(a)
+    return float(a), bool(stop)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
