@@ -16,6 +16,7 @@ DEFAULTS = dict(
   # the driver's own steady gap by speed (m/s -> m), median of 45 h of logs
   user_bp=[0.0, 0.6, 1.9, 3.9, 7.2, 10.8, 14.4, 18.9], user_gap=[4.2, 4.4, 4.8, 7.6, 10.9, 14.0, 17.5, 19.7],
   nominal_s0=6.0,    # m, stop distance of the stock planner; keeps each mode's current gap at speed
+  nom_low_v=0.0,     # m/s: below this the mode's time gap enters the floor only in proportion to speed (0 = off)
   kv=0.8,            # 1/s, speed tracking gain
   kc=0.22,           # 1/s, how fast a gap error is closed (m/s of speed difference per metre)
   kc_low=1.0, kc_v0=3.0, kc_v1=8.0,   # at crawl speeds a surplus gap is closed briskly instead of creeping
@@ -36,12 +37,14 @@ DEFAULTS = dict(
   al_win=0.45,       # s, window of the lead acceleration estimate
   al_max=2.5, al_min=-5.0,
   j_up=3.0,          # m/s3, how fast braking is released
+  j_rel=0.0, rel_dv0=0.3, rel_dv1=0.5, rel_al=-0.3,   # m/s3: brake release rate once we are no faster than a lead that is not braking (0 = off)
   j_up_pos=2.0,      # m/s3, how fast acceleration builds
   vl_tau=0.15,        # s, low-pass on the radar lead speed used by the comfort law
   j_dn=3.5,          # m/s3, how fast comfort braking builds
   j_dn_safe=10.0,    # m/s3, when the safety bound asks
   s_min0=2.5, s_min_t=0.12,   # m and s: minimum gap the safety bound defends
   react=0.3,         # s, own reaction (actuator) time in the safety bound
+  safe_rel=0.0,      # m/s2 per s: how fast the safety bound lets go after it stops asking (0 = at once, as before)
   b_safe_full=2.0, j_dn_safe_soft=3.5,   # safety ramp: j_dn_safe_soft below b_safe_on, full j_dn_safe from b_safe_full
   b_safe_on=2.0,     # m/s2, above this the safety bound may build braking at j_dn_safe
   safe_gain=1.1, safe_b0=1.0, safe_b1=2.0,   # bound is silent below 1.0 m/s2 needed, full above 2.0
@@ -53,12 +56,16 @@ DEFAULTS = dict(
   pre_safe=0.0,      # m/s2: comfort target <= safety requirement + this margin (0 = off)
   end_taper_v=4.0, end_a0=0.3, end_k=0.6, end_smin=3.6, end_gain=1.1,  # m/s, m/s2, 1/s: output braking <= a0 + k*v below end_taper_v (0 = off)
   taper_v=0.0, taper_a0=0.25, taper_a1=1.0, taper_margin=0.0,   # m/s, m/s2, m/s2, m: final-approach taper (0 = off)
+  lead2_comfort=1,   # 0: comfort from the nearest lead only (the second lead still enters the safety bound)
   lead_soft_T=0.25,  # m/s2: temperature of the soft minimum over two leads (0 = hard minimum)
   stop_out_v=0.3,    # m/s: 'stop' is reported to the controller only below this speed (the law itself brakes above it)
   alp_tau0=0.1, alp_tau1=0.2,    # s, low-pass of the lead's positive acceleration below 2 m/s and above 6 m/s (0 = off)
   j_up_roll=3.0,     # m/s3, how fast acceleration builds once rolling (j_up_pos applies at launch)
   acc_over=0.7, acc_floor=1.2,   # m/s2: close behind a lead accelerate at most lead acceleration + acc_over (0 = off)
   pre_go=0, pre_vl=0.15, pre_gap=0.05, pre_window=0.45, pre_a=0.3,   # early brake release on a weak sign of lead motion
+  acc_boost=1.0,     # (read by the planner hook) factor on the mode's acceleration ceiling while following a lead
+  forced_min=0,      # 1 (read by the planner hook): during a forced stop (red light) use min(law, stock) instead of stock alone
+  launch_step=0,     # 1: apply the launch command at once when the lead moves off (0 = ramp at j_up_pos)
   launch_v=0.4, launch_a0=0.9,   # m/s, m/s2: command cap until the car rolls (0 = off)
   crawl_v=2.0, crawl_a0=0.5, crawl_k=0.8,   # lead slower than 2 m/s: acceleration capped at 0.5 + 0.8 x lead speed (+ its own acceleration)
   stop_slack=0.4, stop_need_gain=1.2,   # m, -: rolling in stopped mode: stand at s0 - slack at the latest, 20% margin
@@ -76,6 +83,13 @@ DEFAULTS = dict(
   e_vmin=3.0, e_s0_frac=0.7,          # anticipation speed floor (m/s) for a lead pulling away; floor of s* as a share of s0
   hold_j=0.0, hold_al=0.5,            # m/s3, m/s2: brake release rate while the lead still brakes harder than hold_al (0 = off)
   e_open_band=0.0, e_open_band2=0.01,  # a deficit below band is not restored by braking; full e_open from band + band2
+  # lead source changes (radar <-> camera) and track jumps: the own lead-acceleration estimate must not read the step
+  # in reported speed as braking. sw_guard=0 keeps the old behaviour.
+  sw_guard=0, sw_dv=0.6, sw_jump=2.5, sw_same_d=3.5, sw_tau=0.8,   # m/s per 50 ms step, m, m, s
+  al_min_span=0.0,                    # s of history the own estimate needs after a reset (0 = four samples, as before)
+  g_al_on_vis=0.0, g_dv_vis=3.0,      # m/s2, m/s: stop guidance entry for a camera-only lead (0 = off)
+  vis_vl_tau=0.5, vis_s_k=0.06,       # camera-only lead: slower filters on its speed and distance (they are noisy)
+  e_match=0,                          # 1: the gap-keeping branch still matches the lead's speed (no dead zone below e_open_dv)
   e_smooth=0, e_open_dv_w=0.3,        # 1: blend the gap-keeping floor in over e_open_dv .. +w (m/s) instead of switching
   e_mirror=1.0,                       # 1: when not closing in, accelerate at least as the lead does (gap kept, not opened)
   e_open=0.0, e_open_dv=0.3,          # m/s2, m/s: gentlest gap restoration when not closing in
@@ -110,16 +124,18 @@ class LeadAccel:
     self.vl_f = None
     self.s_f = None
     self.alp = 0.0
+    self.src = None; self.vl_prev = None; self.off = 0.0; self.off_t = 0.0
+    self.jump = 2.5; self.min_span = 0.0
 
   def update(self, t, d_rel, v_lead, v_ego, dt):
-    if self.d_prev is not None and abs(d_rel - self.d_prev - (v_lead - v_ego) * dt) > 2.5:
-      self.buf = []; self.vl_f = None; self.alp = 0.0; self.s_f = None
+    if self.d_prev is not None and abs(d_rel - self.d_prev - (v_lead - v_ego) * dt) > self.jump:
+      self.buf = []; self.vl_f = None; self.alp = 0.0; self.s_f = None; self.off = 0.0
     self.d_prev = d_rel
     self.buf.append((t, v_lead))
     while self.buf and t - self.buf[0][0] > self.win + 1e-6:
       self.buf.pop(0)
     n = len(self.buf)
-    if n < 4:
+    if n < 4 or (self.min_span > 0.0 and t - self.buf[0][0] < self.min_span - 1e-6):
       return None
     mt = sum(x[0] for x in self.buf) / n; mv = sum(x[1] for x in self.buf) / n
     den = sum((x[0] - mt) ** 2 for x in self.buf)
@@ -127,6 +143,7 @@ class LeadAccel:
 
   def reset(self):
     self.buf = []; self.d_prev = None; self.vl_f = None; self.alp = 0.0; self.s_f = None
+    self.src = None; self.vl_prev = None; self.off = 0.0
 
 
 class LeadFollow:
@@ -142,6 +159,9 @@ class LeadFollow:
     self.g_mode = False
     self.g_w = 0.0
     self.sd_x = None; self.sd_v = 0.0
+    self.e_dbg = {}
+    self._vision = False
+    self.as_f = 99.0
 
   def desired_gap(self, v, t_follow):
     """The driver's own measured gap, or the selected mode's present nominal gap where that is wider."""
@@ -155,7 +175,8 @@ class LeadFollow:
       while v > bp[i + 1]: i += 1
       user = gp[i] + (gp[i + 1] - gp[i]) * (v - bp[i]) / (bp[i + 1] - bp[i])
     ramp = min(max((v - 5.0) / 10.0, 0.0), 1.0)
-    return max(user, P['s0'] + t_follow * v + (P['nominal_s0'] - P['s0']) * ramp)
+    k = min(v / P['nom_low_v'], 1.0) if P['nom_low_v'] > 0.0 else 1.0   # crawling: the driver's own gap, not the mode's time gap
+    return max(user, P['s0'] + t_follow * v * k + (P['nominal_s0'] - P['s0']) * ramp)
 
   def coast_accel(self, v):
     P = self.P; bp, av = P['coast_bp'], P['coast_a']
@@ -241,11 +262,15 @@ class LeadFollow:
       a_cah = v * v * al_t / den
     else:
       a_cah = al_t - (dv * dv / (2.0 * s_c) if dv > 0.0 else 0.0)
-    if a_idm >= a_cah:
-      a = a_idm
-    else:
+    def cool(ai):
+      if ai >= a_cah:
+        return ai
       c = P['e_cool']
-      a = (1.0 - c) * a_idm + c * (a_cah + b * math.tanh((a_idm - a_cah) / b))
+      return (1.0 - c) * ai + c * (a_cah + b * math.tanh((ai - a_cah) / b))
+    a = cool(a_idm)
+    # the same response with the gap deficit taken out: what is left is plain speed matching (used by the gap-keeping branch)
+    z_m = max(P['s0'] * P['e_s0_frac'], s_des + v_ant * dv / (2.0 * math.sqrt(am * b))) / max(s, s_des, 0.1)
+    a_match = cool(am * (1.0 - z_m * z_m) if z_m >= 1.0 else am_acc * (1.0 - z_m ** P['e_free_pow']))
     ff_w = min(max((v - P['e_ff_v0']) / max(P['e_ff_v1'] - P['e_ff_v0'], 0.1), 0.0), 1.0)
     # lead acceleration feed-forward: fully once rolling; at crawl speeds only the part above a noise deadband
     al_ff = ff_w * max(al, 0.0) + (1.0 - ff_w) * min(max(al - P['e_ff_dead_low'], 0.0), P['e_ff_cap_low'])
@@ -256,11 +281,17 @@ class LeadFollow:
     w_dv = min(max((P['e_open_dv'] + P['e_open_dv_w'] - dv) / P['e_open_dv_w'], 0.0), 1.0) if P['e_smooth'] else float(dv <= P['e_open_dv'])
     w_al = min(max((al + 2.0 * P['brake_on'] + 0.3) / 0.3, 0.0), 1.0) if P['e_smooth'] else float(al > -P['brake_on'] * 2.0)
     w_keep = w_dv * w_al
+    self.e_dbg = dict(a_idm=a_idm, a_cah=a_cah, dv=dv, w_keep=w_keep, a_pre=a, al_e=al, z=z)
     if w_keep > 0.0:
       deficit = 1.0 - s / max(s_des, 0.1)                # share of the desired gap that is missing
       w_open = min(max((deficit - P['e_open_band']) / max(P['e_open_band2'], 0.01), 0.0), 1.0)
       floor = min(al, 0.0) + P['e_mirror'] * P['ka_pos'] * al_ff - P['e_open'] * w_open   # keep the gap: follow the lead's own speed changes
+      if P['e_match']:
+        # ...and keep matching its speed: a slow closing speed is answered in proportion instead of being ignored until
+        # it crosses e_open_dv (that on/off switch made a brake pulse every few seconds behind a lead that eases off)
+        floor = min(floor, a_match + P['e_mirror'] * P['ka_pos'] * al_ff)
       a = a + w_keep * max(floor - a, 0.0)
+      self.e_dbg['floor'] = floor
     # stopping behind a lead that stands or is stopping: constant-deceleration guidance to the standstill gap.
     # If we follow it exactly the needed deceleration stays constant, so the braking is linear.
     self.stop_dbg = None
@@ -272,6 +303,10 @@ class LeadFollow:
         a = max(a, -P['g_relax_gain'] * v * v / (2.0 * d_r))
     # entered when the lead is slow and braking, or clearly braking hard at any speed up to g_vmax; kept until it speeds up
     enter = (vl < P['g_vlead'] and (vl < 1.0 or al < -P['brake_on'])) or (al < -P['g_al_on'] and vl < P['g_vmax'])
+    if self._vision and P['g_al_on_vis'] > 0.0:
+      # camera-only lead: its acceleration comes from the stock filter, which reads about half of the real braking.
+      # A lead that is already clearly slower and still slowing down is treated as heading for a stop.
+      enter = enter or (al < -P['g_al_on_vis'] and dv > P['g_dv_vis'] and vl < P['g_vmax'])
     self.g_mode = v > P['g_vmin'] and (enter or (self.g_mode and (al < -P['g_al_off'] or vl < 1.0) and vl < P['g_vmax']))
     # crossfade (as game engines blend animations): the guidance weight moves smoothly instead of switching
     tgt = 1.0 if self.g_mode else 0.0
@@ -296,19 +331,42 @@ class LeadFollow:
   def _one(self, k, t, v, lead, t_follow, a_max):
     """Comfort law and safety bound for one lead. lead = (d_rel, v_lead, a_lead_stock)."""
     P = self.P
-    s, vl, al_stock = lead
+    s, vl, al_stock = lead[0], lead[1], lead[2]
+    src = lead[3] if len(lead) > 3 else None          # 1 radar, 0 camera only, None unknown
     vl = max(vl, 0.0)
-    al = self.est[k].update(t, s, vl, v, self.dt)
-    if al is None:
-      al = al_stock
+    E = self.est[k]
+    vision = False
+    if P['sw_guard']:
+      E.jump = P['sw_jump']; E.min_span = P['al_min_span']
+      changed = src is not None and E.src is not None and src != E.src
+      stepped = E.vl_prev is not None and abs(vl - E.vl_prev) > P['sw_dv']    # > 12 m/s2 between two samples: not one object
+      if changed or stepped:
+        # the same car reported by another sensor (about the same distance): its speed did not really jump. Carry the
+        # difference over and let it fade, so the camera's lower speed reading is taken in gradually.
+        # Only at the radar -> camera hand-over itself: a later step in the camera's own reading is new information
+        # (it has found slower traffic further ahead) and is taken at once.
+        same = changed and src == 0 and E.d_prev is not None and abs(s - E.d_prev) < P['sw_same_d']
+        off = (E.vl_f if E.vl_f is not None else E.vl_prev) - vl if same else 0.0
+        E.buf = []; E.vl_f = None; E.s_f = None; E.d_prev = None
+        E.off = off; E.off_t = t
+      E.src = src; E.vl_prev = vl
+      vision = src == 0
+    al = E.update(t, s, vl, v, self.dt)
+    if al is None or vision:
+      al = al_stock                 # camera-only lead: its raw speed is too noisy to differentiate
     al = min(max(al, P['al_min']), P['al_max'])
     if vl < 0.3 and al < 0.0:
       al = 0.0                      # a stopped lead does not keep decelerating
     al_raw = al
     vl_raw = vl
-    E = self.est[k]
-    E.vl_f = vl if E.vl_f is None else E.vl_f + min(self.dt / max(P['vl_tau'], self.dt), 1.0) * (vl - E.vl_f)
+    self._vision = vision
+    vl_tau = P['vis_vl_tau'] if vision else P['vl_tau']
+    E.vl_f = vl if E.vl_f is None else E.vl_f + min(self.dt / max(vl_tau, self.dt), 1.0) * (vl - E.vl_f)
     vl = max(E.vl_f, 0.0)                                         # comfort law: radar speed steps smoothed; safety bound: raw
+    if E.off != 0.0:
+      w_off = math.exp(-(t - E.off_t) / max(P['sw_tau'], 0.05))
+      if w_off < 0.02: E.off = 0.0
+      vl = max(vl + E.off * w_off, 0.0)
     # gap estimate for the comfort law: predicted from the speed difference, nudged toward the radar distance (alpha filter);
     # removes distance noise without lagging behind real closing or opening. The safety bound keeps the raw distance.
     s_raw = s
@@ -317,7 +375,7 @@ class LeadFollow:
         E.s_f = s
       else:
         E.s_f += (vl_raw - v) * self.dt
-        E.s_f += P['s_k'] * (s - E.s_f)
+        E.s_f += (P['vis_s_k'] if vision else P['s_k']) * (s - E.s_f)
       s = E.s_f
     # comfort uses a calmer estimate (own, blended with the smooth stock one); the safety bound below uses the most pessimistic
     al = (1.0 - P['al_mix']) * al + P['al_mix'] * min(max(al_stock, P['al_min']), P['al_max'])
@@ -389,6 +447,7 @@ class LeadFollow:
     elif n < P['safe_b1']: a_safe = -P['safe_gain'] * P['safe_b1'] * (n - P['safe_b0']) / (P['safe_b1'] - P['safe_b0'])
     else: a_safe = -P['safe_gain'] * n
     d = dict(e=e, s_des=s_des, al=al, v_tgt=v_tgt, a_need=a_need, a_req=a_req, a_free=a_free); d.update(band_dbg)
+    d.update(getattr(self, 'e_dbg', {}))
     return a, a_safe, d
 
   def update(self, t, v, leads, t_follow, a_max, a_cap=99.0, a_prev=None, standstill=False):
@@ -396,17 +455,24 @@ class LeadFollow:
     Returns (a_target, should_stop, active)."""
     P = self.P
     res = []
+    self._lead0_res = None
     for k in range(2):
       if k < len(leads) and leads[k] is not None:
         res.append(self._one(k, t, v, leads[k], t_follow, a_max) + (leads[k],))
+        if k == 0: self._lead0_res = res[-1]
       else:
         self.est[k].reset()
     if not res:
-      self.active = False; self.stopped = False; self.sd_x = None
+      self.active = False; self.stopped = False; self.sd_x = None; self.as_f = 99.0
       return None, False, False
     if a_prev is not None and not self.active:
       self.a_out = a_prev            # bumpless start from whatever was commanded before
     a_c, a_s, d, lead = min(res, key=lambda r: min(r[0], r[1]))
+    a_s_all = min(r[1] for r in res)
+    if not P['lead2_comfort'] and self._lead0_res is not None:
+      # comfort follows the nearest lead only; the car ahead of it still counts in the safety bound
+      a_c, _, d, lead = self._lead0_res
+      res = [self._lead0_res]
     if len(res) > 1 and P['lead_soft_T'] > 0.0:
       # soft minimum of the two leads' comfort accelerations: no step when the binding lead changes
       T_ = P['lead_soft_T']; vals = [r[0] for r in res]; m_ = min(vals)
@@ -416,8 +482,14 @@ class LeadFollow:
       dlt = sorted(vals)[1] - m_
       a_c = m_ - T_ * math.log(1.0 + math.exp(-dlt / T_)) + T_ * math.log(2.0) * math.exp(-dlt / T_)
     self.dbg_in = dict(a_one=a_c, cap=a_cap, amax=a_max, k=float([r[3] for r in res].index(lead)) if len(res) > 1 else 0.0, n=float(len(res)))
-    a_s = min(r[1] for r in res)
-    s, vl, _ = lead
+    a_s = min(min(r[1] for r in res), a_s_all)   # the safety bound always covers both leads
+    if P['safe_rel'] > 0.0:
+      # the bound comes on at once but lets go gradually: its input (lead braking from 0.45 s of radar speed) is noisy,
+      # and a bound that switches on and off every sample makes the brake pump at the fast safety ramp
+      self.as_f = min(a_s, self.as_f + P['safe_rel'] * self.dt)
+      if self.as_f > -0.2: self.as_f = 99.0
+      a_s = min(a_s, self.as_f)
+    s, vl = lead[0], lead[1]
     a_c = min(a_c, a_cap)
     if P['pre_safe'] > 0.0 and a_s < 9.0:
       # the comfort target follows the safety requirement with a margin, so braking starts earlier and gently and the
@@ -490,6 +562,10 @@ class LeadFollow:
       jc = P['j_comfort']
       j_dn = min(j_dn, jc + (j_dn - jc) * u_b) if j_dn > jc else j_dn
       j_up = min(j_up, jc + (j_up - jc) * max(u_a, u_b if self.a_out < 0.0 else 0.0)) if j_up > jc else j_up
+      if P['j_rel'] > 0.0 and self.a_out < 0.0 and d['al'] > P['rel_al']:
+        # a driver lets go of the brake as soon as the lead stops braking and we are no longer catching up
+        u_r = min(max((vl - v + P['rel_dv0']) / P['rel_dv1'], 0.0), 1.0)
+        j_up = max(j_up, jc + (P['j_rel'] - jc) * u_r)
       # the rate also grows with the difference instead of jumping at j_gate
       gap_w = min(abs(a_c - self.a_out) / max(P['j_gate'], 0.01), 1.0)
       r_dn = P['j_fine'] + (j_dn - P['j_fine']) * gap_w; r_up = P['j_fine'] + (j_up - P['j_fine']) * gap_w
@@ -497,6 +573,10 @@ class LeadFollow:
     else:
       lo = self.a_out - (j_dn if big else P['j_fine']) * self.dt; hi = self.a_out + (j_up if big else P['j_fine']) * self.dt
     a = min(max(a_c, lo), hi)
+    if P['launch_step'] and v < P['launch_v'] and not self.stopped and a_c > 0.0 and self.a_out >= -0.05:
+      # moving off: the car needs about 1.2 s after a positive command before it rolls, so the launch command is
+      # applied at once instead of being ramped up (the launch cap on a_c still holds)
+      a = max(a, min(a_c, P['launch_a0']))
     if a_s < a:
       # ramp of the safety bound grows smoothly with how much braking it asks for (hard ramp only for hard demands)
       w_s = min(max((-a_s - P['b_safe_on']) / max(P['b_safe_full'] - P['b_safe_on'], 0.01), 0.0), 1.0)

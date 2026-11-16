@@ -3255,12 +3255,16 @@ class LongitudinalPlanner:
     leads = []
     if lead_control_active:
       for lead in (self.lead_one, self.lead_two):
-        leads.append((float(lead.dRel), float(lead.vLead), float(lead.aLeadK)) if lead.status else None)
+        leads.append((float(lead.dRel), float(lead.vLead), float(lead.aLeadK), int(bool(lead.radar))) if lead.status else None)
+    # While StarPilot is forcing a stop (red light, stop sign) the stock plan used to drive alone, also behind a queue.
+    # With forced_min the law keeps running there and the harder of the two brakings is used.
+    forced_min = bool(self.follow_law.P.get('forced_min', 0))
+    handback = bool(stock_stop and self.mpc.source not in ('lead0', 'lead1') and
+                    float(self.lead_one.dRel) > max(FOLLOW_LAW_HANDBACK_GAP, FOLLOW_LAW_HANDBACK_T * v_ego))
+    both = forced_min and (forced or handback)
     use = (
-      self._follow_law_enabled(now_t) and not experimental_mode and not inactive and not forced and
-      any(l is not None for l in leads) and
-      not (stock_stop and self.mpc.source not in ('lead0', 'lead1') and
-           float(self.lead_one.dRel) > max(FOLLOW_LAW_HANDBACK_GAP, FOLLOW_LAW_HANDBACK_T * v_ego))
+      self._follow_law_enabled(now_t) and not experimental_mode and not inactive and
+      any(l is not None for l in leads) and ((not forced and not handback) or both)
     )
     if not use:
       if self.follow_law_active:
@@ -3274,6 +3278,15 @@ class LongitudinalPlanner:
       self._follow_law_last_out = out
       return out, stock_stop
 
+    # behind a lead that pulls away the acceleration ceiling of the aggressive mode may be raised by acc_boost
+    # (1 = as set), never above 2 m/s2; the other modes keep their own ceiling
+    boost = float(self.follow_law.P.get('acc_boost', 1.0))
+    try:
+      aggressive = int(sm['selfdriveState'].personality.raw) == 0
+    except Exception:
+      aggressive = False
+    if boost > 1.0 and aggressive:
+      accel_max = min(accel_max * boost, max(accel_max, 2.0))
     # acceleration allowed by the set speed (curves and speed limits arrive through v_cruise)
     cruise_err = float(v_cruise) - v_ego
     a_cap = min(accel_max, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN))
@@ -3281,6 +3294,8 @@ class LongitudinalPlanner:
       a_cap = min(a_cap, stock_a) if cruise_err > 0.0 else stock_a   # at or above the set speed the stock cruise plan decides
     a, stop, _ = self.follow_law.update(now_t, v_ego, leads, float(plan.tFollow), float(accel_max),
                                         a_cap=float(a_cap), a_prev=prev_a)
+    if both:
+      a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     self.follow_law_active = True
     self._follow_law_last_out = a
     # keep the stock solver's state on the acceleration that is really commanded, so a later hand-back is smooth
