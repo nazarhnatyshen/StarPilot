@@ -1,4 +1,5 @@
 import os
+import time
 import numpy as np
 
 from opendbc.car.gm.values import CAR, GMFlags
@@ -146,6 +147,13 @@ class LongControlVehicleTuning:
     self.follow_law_full_bypass = False
     self._follow_law_on = False
     self._follow_law_frame = 0
+    # light standstill hold behind a lead (opt-in: a number in /data/follow_law_hold, e.g. -0.8). The Toyota interface raises the
+    # PCM command by at most 4 m/s2 per second, so from the usual -2.0 hold the brake cannot begin to release for 0.6 s.
+    self.follow_law_hold = None          # test override
+    self._follow_law_hold_file = None
+    self._sienna_stand_frames = 0
+    self._sienna_rolled = False
+    self._sienna_stop_t = 0.0
     self.is_toyota_sienna = bool(
       CP.brand == "toyota" and
       str(getattr(CP, "carFingerprint", "")) in (
@@ -200,6 +208,11 @@ class LongControlVehicleTuning:
 
   def shape_stopping_accel(self, output_accel, a_target, should_stop, v_ego, has_lead, stop_accel, leads=None):
     """Shape low-speed stop braking without overriding urgent targets."""
+    if self.is_toyota_sienna:
+      shaped = self._sienna_light_hold(output_accel, should_stop, v_ego, stop_accel, leads)
+      if shaped is not None:
+        return shaped
+
     if self.is_ford_mach_e and should_stop and 0.1 < v_ego < FORD_MACH_E_FINAL_STOP_MAX_SPEED and a_target <= -1.5:
       return min(float(output_accel), float(a_target))
 
@@ -353,12 +366,37 @@ class LongControlVehicleTuning:
     self.gm_truck_filtered_a_target += alpha * (float(a_target) - self.gm_truck_filtered_a_target)
     return self.gm_truck_filtered_a_target
 
+  def _sienna_light_hold(self, output_accel, should_stop, v_ego, stop_accel, leads, now=None):
+    """Standing still behind a lead with the own follow law on: hold with a light brake command so the car can move off
+    sooner. If the car rolls although it should stand, the full hold is applied at once and kept until the next release.
+    Returns None when it does not apply (the stock ramp to stop_accel is used)."""
+    now = time.monotonic() if now is None else now
+    if now - self._sienna_stop_t > 0.2:          # a new stop (this is only called while stopping)
+      self._sienna_stand_frames = 0; self._sienna_rolled = False
+    self._sienna_stop_t = now
+    on = self.follow_law_bypass(leads)
+    hold = self.follow_law_hold if self.follow_law_hold is not None else self._follow_law_hold_file
+    if not on or hold is None or not should_stop or self._sienna_rolled:
+      return None
+    if v_ego < 0.05:
+      self._sienna_stand_frames = min(self._sienna_stand_frames + 1, 1000)
+      return max(float(output_accel), float(hold))
+    if self._sienna_stand_frames >= 30 and v_ego > 0.15:
+      self._sienna_rolled = True
+      return float(stop_accel)
+    return None
+
   def follow_law_bypass(self, leads):
     """True while the own follow law (flag file, see longitudinal_planner.py) is on and a lead is present."""
     if self.follow_law_force is None:
       self._follow_law_frame += 1
       if self._follow_law_frame % 100 == 1:
         self._follow_law_on = os.path.exists("/data/follow_law_on")
+        try:
+          with open("/data/follow_law_hold") as f:
+            self._follow_law_hold_file = min(max(float(f.read().strip()), -2.0), -0.4)
+        except Exception:
+          self._follow_law_hold_file = None
       on = self._follow_law_on
     else:
       on = bool(self.follow_law_force)

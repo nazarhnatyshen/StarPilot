@@ -93,6 +93,9 @@ DEFAULTS = dict(
   e_smooth=0, e_open_dv_w=0.3,        # 1: blend the gap-keeping floor in over e_open_dv .. +w (m/s) instead of switching
   e_mirror=1.0,                       # 1: when not closing in, accelerate at least as the lead does (gap kept, not opened)
   e_open=0.0, e_open_dv=0.3,          # m/s2, m/s: gentlest gap restoration when not closing in
+  g_soft=0.0, g_soft_gap=0.0,         # m/s2, m: stop guidance may stop closer than g_gap (down to g_soft_gap, or end_smin if 0) rather than brake harder than g_soft (0 = off)
+  go_hold=0.0,                        # s: after moving off, 'stopped' is not re-entered for this long unless the lead stands again (0 = off)
+  go_al=0.0, go_vl2=0.2,              # m/s2, m/s: also release when the lead moves at go_vl2 for two samples and its filtered acceleration exceeds go_al (0 = off)
   g_relax=0, g_relax_al=0.8, g_relax_gain=1.08,   # cap braking at what a stop behind the lead's stopping point needs
   g_al_on=1.6, g_al_off=0.2, g_vmax=17.0,   # m/s2, m/s2, m/s: stop guidance for a lead braking harder than 1 m/s2 below 60 km/h
   g_lag=0.3,
@@ -162,6 +165,8 @@ class LeadFollow:
     self.e_dbg = {}
     self._vision = False
     self.as_f = 99.0
+    self.go_t = None
+    self.go_cnt2 = 0
 
   def desired_gap(self, v, t_follow):
     """The driver's own measured gap, or the selected mode's present nominal gap where that is wider."""
@@ -315,6 +320,10 @@ class LeadFollow:
     if self.g_w > 0.0 and v > P['g_vmin']:
       d_lead = vl * vl / (2.0 * max(-al, P['g_lead_b'])) if (vl > 0.3 and self.g_mode) else 0.0
       d = s + d_lead - P['g_gap'] - v * P['g_lag'] - P['taper_margin']   # the car answers ~0.3 s late: plan from where it will be
+      if P['g_soft'] > 0.0:
+        # already close and rolling: a driver stops a little closer instead of braking hard for the usual gap
+        d_far = s + d_lead - (P['g_soft_gap'] if P['g_soft_gap'] > 0.0 else P['end_smin']) - v * P['g_lag']
+        d = min(max(d, v * v / (2.0 * P['g_soft'])), max(d_far, d))
       b_req = v * v / (2.0 * max(d, 0.5))
       lowv = min(max(v / P['g_low_v'], P['g_low_min']), 1.0)
       on0, on1 = P['g_on0'] * lowv, P['g_on1'] * lowv
@@ -510,12 +519,15 @@ class LeadFollow:
       self.s_ref = min(self.s_ref, s) if v < 0.1 else self.s_ref
       go_vl, go_gap, go_n = P['go_vl'], P['go_gap'], P['go_n']
       self.go_cnt = self.go_cnt + 1 if vl > go_vl else 0
+      self.go_cnt2 = self.go_cnt2 + 1 if vl >= P['go_vl2'] else 0
+      early = P['go_al'] > 0.0 and self.go_cnt2 >= 2 and lead[2] > P['go_al']
       moved = s > self.s_ref + go_gap
-      if (self.go_cnt >= go_n and moved) or vl > P['go_vl_sure'] or s > self.s_ref + P['go_e']:
-        self.stopped = False
+      if (self.go_cnt >= go_n and moved) or vl > P['go_vl_sure'] or s > self.s_ref + P['go_e'] or early:
+        self.stopped = False; self.go_t = t
     else:
-      if vl < P['stop_vl'] and ((v < P['stop_v'] and d['e'] < P['stop_e'] + P['stop_e_v'] * v) or (v < 0.15 and s - P['s0'] < P['still_dead'])):
-        self.stopped = True; self.s_ref = s; self.go_cnt = 0
+      held = P['go_hold'] > 0.0 and self.go_t is not None and (t - self.go_t) < P['go_hold'] and vl > 0.1   # just released: no flapping
+      if not held and vl < P['stop_vl'] and ((v < P['stop_v'] and d['e'] < P['stop_e'] + P['stop_e_v'] * v) or (v < 0.15 and s - P['s0'] < P['still_dead'])):
+        self.stopped = True; self.s_ref = s; self.go_cnt = 0; self.go_cnt2 = 0
     # pre-release: on the first weak sign that the lead moves, start releasing the brake (the car needs ~0.7 s before it
     # rolls); if the full release condition does not confirm within pre_window, hold again - before the car has moved
     pre = False
