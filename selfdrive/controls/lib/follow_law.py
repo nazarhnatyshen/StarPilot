@@ -96,6 +96,8 @@ DEFAULTS = dict(
   g_soft=0.0, g_soft_gap=0.0,         # m/s2, m: stop guidance may stop closer than g_gap (down to g_soft_gap, or end_smin if 0) rather than brake harder than g_soft (0 = off)
   go_hold=0.0,                        # s: after moving off, 'stopped' is not re-entered for this long unless the lead stands again (0 = off)
   go_al=0.0, go_vl2=0.2,              # m/s2, m/s: also release when the lead moves at go_vl2 for two samples and its filtered acceleration exceeds go_al (0 = off)
+  go_kick=0.0, go_kick_t=1.5,         # m/s2, s: after the release behind a lead that keeps moving off, command go_kick at once instead of waiting
+                                      # until the gap exceeds the standstill gap (the car needs ~0.9 s before it rolls); 0 = off
   g_relax=0, g_relax_al=0.8, g_relax_gain=1.08,   # cap braking at what a stop behind the lead's stopping point needs
   g_al_on=1.6, g_al_off=0.2, g_vmax=17.0,   # m/s2, m/s2, m/s: stop guidance for a lead braking harder than 1 m/s2 below 60 km/h
   g_lag=0.3,
@@ -589,6 +591,11 @@ class LeadFollow:
       # moving off: the car needs about 1.2 s after a positive command before it rolls, so the launch command is
       # applied at once instead of being ramped up (the launch cap on a_c still holds)
       a = max(a, min(a_c, P['launch_a0']))
+    if (P['go_kick'] > 0.0 and not self.stopped and self.go_t is not None and (t - self.go_t) < P['go_kick_t'] and v < P['launch_v']
+        and vl >= P['go_vl2'] and lead[2] > 0.0 and s >= self.s_ref and self.a_out >= -0.05):
+      # just released and the lead is still moving off: the gap is at most a few cm above where the car stood, which the
+      # comfort law reads as "too close"; a driver starts anyway. Ends as soon as the lead slows or the car rolls.
+      a = max(a, min(P['go_kick'], P['launch_a0'] if P['launch_a0'] > 0.0 else P['go_kick']))
     if a_s < a:
       # ramp of the safety bound grows smoothly with how much braking it asks for (hard ramp only for hard demands)
       w_s = min(max((-a_s - P['b_safe_on']) / max(P['b_safe_full'] - P['b_safe_on'], 0.01), 0.0), 1.0)

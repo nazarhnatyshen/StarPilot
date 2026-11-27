@@ -42,5 +42,6 @@
  "g_soft": 2.0,
  "g_soft_gap": 3.3,
  "go_hold": 0.8,
- "go_al": 0.3
+ "go_al": 0.3,
+ "go_kick": 0.5
 }
