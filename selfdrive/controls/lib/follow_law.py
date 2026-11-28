@@ -96,6 +96,7 @@ DEFAULTS = dict(
   g_soft=0.0, g_soft_gap=0.0,         # m/s2, m: stop guidance may stop closer than g_gap (down to g_soft_gap, or end_smin if 0) rather than brake harder than g_soft (0 = off)
   go_hold=0.0,                        # s: after moving off, 'stopped' is not re-entered for this long unless the lead stands again (0 = off)
   go_al=0.0, go_vl2=0.2,              # m/s2, m/s: also release when the lead moves at go_vl2 for two samples and its filtered acceleration exceeds go_al (0 = off)
+  mode_std={}, mode_rel={},           # parameter overrides while the standard / relaxed driving mode is selected (aggressive = the base set)
   go_kick=0.0, go_kick_t=1.5,         # m/s2, s: after the release behind a lead that keeps moving off, command go_kick at once instead of waiting
                                       # until the gap exceeds the standstill gap (the car needs ~0.9 s before it rolls); 0 = off
   g_relax=0, g_relax_al=0.8, g_relax_gain=1.08,   # cap braking at what a stop behind the lead's stopping point needs
@@ -168,6 +169,7 @@ class LeadFollow:
     self._vision = False
     self.as_f = 99.0
     self.go_t = None
+    self._p_cur = None; self._p_base = None; self._p_mode = {}
     self.go_cnt2 = 0
 
   def desired_gap(self, v, t_follow):
@@ -461,9 +463,16 @@ class LeadFollow:
     d.update(getattr(self, 'e_dbg', {}))
     return a, a_safe, d
 
-  def update(self, t, v, leads, t_follow, a_max, a_cap=99.0, a_prev=None, standstill=False):
+  def update(self, t, v, leads, t_follow, a_max, a_cap=99.0, a_prev=None, standstill=False, mode=0):
     """leads: list of up to two (d_rel, v_lead, a_lead_stock) or None. a_cap: acceleration of the cruise/no-lead plan.
-    Returns (a_target, should_stop, active)."""
+    Returns (a_target, should_stop, active). mode: 0 aggressive (base parameters), 1 standard, 2 relaxed."""
+    if self.P is not self._p_cur:      # first call, or the parameter set was replaced from outside (reload, tests)
+      self._p_base = self.P; self._p_mode = {}
+    m = mode if mode in (1, 2) else 0
+    if m not in self._p_mode:
+      ov = (self._p_base.get('mode_std') if m == 1 else self._p_base.get('mode_rel')) if m else None
+      self._p_mode[m] = dict(self._p_base, **{k: x for k, x in ov.items() if k in DEFAULTS and not k.startswith('mode_')}) if ov else self._p_base
+    self.P = self._p_cur = self._p_mode[m]
     P = self.P
     res = []
     self._lead0_res = None

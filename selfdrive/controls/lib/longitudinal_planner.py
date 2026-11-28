@@ -3282,9 +3282,10 @@ class LongitudinalPlanner:
     # (1 = as set), never above 2 m/s2; the other modes keep their own ceiling
     boost = float(self.follow_law.P.get('acc_boost', 1.0))
     try:
-      aggressive = int(sm['selfdriveState'].personality.raw) == 0
+      pers = int(sm['selfdriveState'].personality.raw)
     except Exception:
-      aggressive = False
+      pers = 1
+    aggressive = pers == 0
     if boost > 1.0 and aggressive:
       accel_max = min(accel_max * boost, max(accel_max, 2.0))
     # acceleration allowed by the set speed (curves and speed limits arrive through v_cruise)
@@ -3293,7 +3294,7 @@ class LongitudinalPlanner:
     if self.mpc.source == 'cruise' and cruise_err < 1.0:
       a_cap = min(a_cap, stock_a) if cruise_err > 0.0 else stock_a   # at or above the set speed the stock cruise plan decides
     a, stop, _ = self.follow_law.update(now_t, v_ego, leads, float(plan.tFollow), float(accel_max),
-                                        a_cap=float(a_cap), a_prev=prev_a)
+                                        a_cap=float(a_cap), a_prev=prev_a, mode=pers)
     if both:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     self.follow_law_active = True
