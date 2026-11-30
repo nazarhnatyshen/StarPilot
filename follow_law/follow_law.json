@@ -89,5 +89,8 @@
    23.93
   ],
   "t_user": 1.274
- }
+ },
+ "early_b": 0.7,
+ "relax_rate": 0.5,
+ "relax_open": 0.3
 }

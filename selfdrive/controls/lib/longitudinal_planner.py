@@ -3244,6 +3244,21 @@ class LongitudinalPlanner:
         self.follow_law_on = False
     return self.follow_law_on
 
+  def _follow_law_early(self, v_ego):
+    P = self.follow_law.P
+    b_on = float(P.get('early_b', 0.0))
+    need = 0.0
+    if b_on > 0.0:
+      for lead in (self.lead_one, self.lead_two):
+        if lead.status and lead.radar:
+          closing = v_ego - max(float(lead.vLead), 0.0)
+          if closing > 0.5:
+            need = max(need, closing * closing / (2.0 * max(float(lead.dRel) - float(P.get('early_gap', 3.5)), 1.0)))
+    on = getattr(self, '_follow_law_early_on', False)
+    self._follow_law_early_on = b_on > 0.0 and (need >= b_on or (on and need >= float(P.get('early_b_off', 0.3))))
+    self._follow_law_early_n = getattr(self, '_follow_law_early_n', 0) + 1 if self._follow_law_early_on else 0
+    return self._follow_law_early_on and self._follow_law_early_n * self.dt >= float(P.get('early_t', 0.2))
+
   def _follow_law_step(self, sm, now_t, v_ego, v_cruise, accel_max, lead_control_active, experimental_mode,
                        inactive, stock_a, stock_stop, prev_a):
     """Replace the stock reaction to a lead by the follow law. Returns (a_target, should_stop).
@@ -3253,6 +3268,14 @@ class LongitudinalPlanner:
     forced = bool(getattr(plan, 'forcingStop', False) or getattr(plan, 'redLight', False) or
                   getattr(plan, 'stopSignConfirmed', False))
     leads = []
+    early = False
+    if not lead_control_active:
+      # StarPilot's tracking flag comes 0.5 s after the lead, and later still while the lead is beyond the end of the
+      # model's path. A radar lead we are closing in on is handed to the law at once when reaching it comfortably
+      # already needs braking, so the braking starts earlier and stays lower.
+      lead_control_active = early = self._follow_law_early(v_ego)
+    else:
+      self._follow_law_early_on = False; self._follow_law_early_n = 0
     if lead_control_active:
       for lead in (self.lead_one, self.lead_two):
         leads.append((float(lead.dRel), float(lead.vLead), float(lead.aLeadK), int(bool(lead.radar))) if lead.status else None)
@@ -3295,6 +3318,11 @@ class LongitudinalPlanner:
       a_cap = min(a_cap, stock_a) if cruise_err > 0.0 else stock_a   # at or above the set speed the stock cruise plan decides
     a, stop, _ = self.follow_law.update(now_t, v_ego, leads, float(plan.tFollow), float(accel_max),
                                         a_cap=float(a_cap), a_prev=prev_a, mode=pers)
+    if early:
+      # not confirmed by StarPilot yet: light braking only; the law's own state follows what is really commanded
+      a = max(float(a), min(float(self.follow_law.P.get('early_a', -1.2)), float(prev_a)),
+              float(prev_a) - float(self.follow_law.P.get('early_j', 1.2)) * self.dt)
+      self.follow_law.a_out = a
     if both:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     self.follow_law_active = True

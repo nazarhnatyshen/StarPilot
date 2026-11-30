@@ -106,6 +106,18 @@ DEFAULTS = dict(
   sd_time=0.0, sd_bypass=0.6,         # s, m/s2: SmoothDamp time of the comfort target (0 = off); bypass for sudden braking
   g_fade_in=0.0, g_fade_out=0.0,      # 1/s: crossfade rates of the stop guidance (0 = switch instantly)
   g_vmin=1.0, g_vlead=4.0, g_lead_b=1.0, g_gap=4.2, g_on0=0.3, g_on1=0.9, g_gain=1.15, g_low_v=3.0, g_low_min=0.25,   # stop guidance: start fading in at 0.3 m/s2 needed, full from 0.9
+  # early hand-over: a radar lead that StarPilot does not track yet (its flag waits for the model path and a 0.5 s filter) is given
+  # to the law at once when reaching it comfortably already needs early_b m/s2 of braking; let go again below early_b_off. 0 = off
+  # Until StarPilot confirms the lead the law may brake no harder than early_a (a phantom radar object then costs only a
+  # light, short slow-down), and the lead must have been there for early_t seconds (drops single-sample radar flicker).
+  early_b=0.0, early_b_off=0.3, early_gap=3.5, early_a=-1.2, early_t=0.2, early_j=1.2,   # early_j: how fast (m/s3) that light braking may build up
+  # gap relaxation: when the law takes over, or the car ahead is replaced by a closer one (cut-in), and we are not closing
+  # in fast, the wanted gap starts at the present gap and grows back to the mode's gap at relax_rate m/s - the gap is
+  # opened by easing off, not by braking for it. Never below s0 + relax_tmin seconds, at most relax_frac of the gap. 0 = off
+  relax_rate=0.0, relax_frac=0.45, relax_tmin=0.7, relax_vmin=5.0, relax_dv0=1.0, relax_dv1=3.0, relax_jump=0,   # relax_jump 1: also when the radar object is replaced
+  relax_open=0.0,   # while the gap is being grown back: how much easing off (m/s2) is allowed for it when the lead holds its speed
+  # e_open (gentle opening of a short gap) only while the lead is not pulling away by itself and above crawl speed. 0 = always
+  e_open_away=0.0, e_open_v0=3.0, e_open_v1=6.0,
   band_lo=0.8, band_hi=1.35,          # near and far bound as a share of the desired gap's speed-dependent part
   coast_bp=[0.0, 1.5, 4.2, 6.9, 10.4, 14.6, 19.4, 25.0, 31.0],            # m/s
   coast_a=[0.0, 0.0, -0.16, -0.33, -0.38, -0.40, -0.43, -0.48, -0.50],    # m/s2 with no pedal, measured on this car
@@ -132,10 +144,12 @@ class LeadAccel:
     self.alp = 0.0
     self.src = None; self.vl_prev = None; self.off = 0.0; self.off_t = 0.0
     self.jump = 2.5; self.min_span = 0.0
+    self.fresh = True; self.relax = 0.0; self.jumped = False
 
   def update(self, t, d_rel, v_lead, v_ego, dt):
     if self.d_prev is not None and abs(d_rel - self.d_prev - (v_lead - v_ego) * dt) > self.jump:
       self.buf = []; self.vl_f = None; self.alp = 0.0; self.s_f = None; self.off = 0.0
+      self.jumped = True
     self.d_prev = d_rel
     self.buf.append((t, v_lead))
     while self.buf and t - self.buf[0][0] > self.win + 1e-6:
@@ -150,6 +164,7 @@ class LeadAccel:
   def reset(self):
     self.buf = []; self.d_prev = None; self.vl_f = None; self.alp = 0.0; self.s_f = None
     self.src = None; self.vl_prev = None; self.off = 0.0
+    self.fresh = True; self.relax = 0.0; self.jumped = False
 
 
 class LeadFollow:
@@ -255,7 +270,7 @@ class LeadFollow:
     P = self.P
     am, b = P['e_a'], P['e_b']
     dv = v - vl                                       # approach rate, + when closing
-    s_des = self.desired_gap(v, t_follow)
+    s_des = self.desired_gap(v, t_follow) - getattr(self, '_relax', 0.0)
     # a lead pulling away is anticipated even from standstill (plain IDM multiplies by our own speed, which is 0 there)
     v_ant = max(v, P['e_vmin']) if dv < 0.0 else max(v, P['e_vmin_close'])   # closing in is anticipated at crawl speeds too
     s_star = max(P['s0'] * P['e_s0_frac'], s_des + v_ant * dv / (2.0 * math.sqrt(am * b)))
@@ -294,7 +309,13 @@ class LeadFollow:
     if w_keep > 0.0:
       deficit = 1.0 - s / max(s_des, 0.1)                # share of the desired gap that is missing
       w_open = min(max((deficit - P['e_open_band']) / max(P['e_open_band2'], 0.01), 0.0), 1.0)
+      if P['e_open_away'] > 0.0:
+        w_open *= min(max((dv + P['e_open_away']) / P['e_open_away'], 0.0), 1.0) * min(max((v - P['e_open_v0']) / max(P['e_open_v1'] - P['e_open_v0'], 0.1), 0.0), 1.0)
       floor = min(al, 0.0) + P['e_mirror'] * P['ka_pos'] * al_ff - P['e_open'] * w_open   # keep the gap: follow the lead's own speed changes
+      rl = getattr(self, '_relax', 0.0)
+      if rl > 0.0 and P['relax_open'] > 0.0:
+        # recovering the gap after a take-over: ease off for it, but not while the lead is pulling away by itself
+        floor -= P['relax_open'] * min(rl, 1.0) * min(max((dv + 0.5) / 0.5, 0.0), 1.0)
       if P['e_match']:
         # ...and keep matching its speed: a slow closing speed is answered in proportion instead of being ignored until
         # it crosses e_open_dv (that on/off switch made a brake pulse every few seconds behind a lead that eases off)
@@ -362,6 +383,7 @@ class LeadFollow:
         off = (E.vl_f if E.vl_f is not None else E.vl_prev) - vl if same else 0.0
         E.buf = []; E.vl_f = None; E.s_f = None; E.d_prev = None
         E.off = off; E.off_t = t
+        if not same: E.jumped = True
       E.src = src; E.vl_prev = vl
       vision = src == 0
     al = E.update(t, s, vl, v, self.dt)
@@ -430,6 +452,17 @@ class LeadFollow:
     al_ff = min(al, 0.0) * ff + P['ka_pos'] * max(al, 0.0)
     a = min(a_rel + al_ff, a_max)
     band_dbg = {}
+    self._relax = 0.0
+    if P['relax_rate'] > 0.0:
+      s_full = self.desired_gap(v, t_follow)
+      if E.fresh or (E.jumped and P['relax_jump']):
+        w_dv = min(max((P['relax_dv1'] - (v - vl)) / max(P['relax_dv1'] - P['relax_dv0'], 0.01), 0.0), 1.0)
+        ok = v > P['relax_vmin'] and src != 0            # camera-only leads: their distance jumps about, no relaxation
+        E.relax = w_dv * min(max(s_full - max(s, P['s0'] + P['relax_tmin'] * v), 0.0), P['relax_frac'] * s_full) if ok else 0.0
+      else:
+        E.relax = max(min(E.relax - P['relax_rate'] * self.dt, s_full - s), 0.0)   # grows back; never more than the real shortfall
+      self._relax = E.relax
+    E.fresh = False; E.jumped = False
     if P['core'] == 'eidm':
       a, e = self._eidm(s, v, vl, al, t_follow, a_max)
     elif P['band']:
