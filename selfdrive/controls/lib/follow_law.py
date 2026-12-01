@@ -104,6 +104,25 @@ DEFAULTS = dict(
   g_lag=0.3,
   s_k=0.15,                           # gain of the gap estimate toward the radar distance per 50 ms (1 = raw distance)
   sd_time=0.0, sd_bypass=0.6,         # s, m/s2: SmoothDamp time of the comfort target (0 = off); bypass for sudden braking
+  g_al_dv=0.0, g_dv=5.0, g_vl_dv=10.0,   # m/s2, m/s, m/s: stop guidance also for a slow lead that is slowing while we close in fast (a queue far ahead); 0 = off
+  g_fade_dv=0.0,                      # 1/s: that early entry comes in gradually (0 = at once); the usual entry conditions still switch at once
+  noacc_dv=0.0, noacc_al0=0.3, noacc_al1=0.7,   # m/s: no acceleration toward a lead that is slower and braking; full effect from this closing speed (0 = off)
+  # steady following: while nothing a driver would notice is happening (the lead holds its speed within a few km/h, the
+  # gap is about right, nobody brakes) small speed differences and gap errors are left to the gap instead of being
+  # chased with the accelerator. The gains come back at once when the car closes in, the lead brakes or the gap gets
+  # short, and within calm_tau when the lead really pulls away. calm = 0 switches it off.
+  calm=0.0, calm_gv=0.25, calm_ge=0.35, calm_ga=0.0,       # share of the speed-difference, gap-error and lead-acceleration response kept
+  calm_dvc0=0.4, calm_dvc1=0.9,       # m/s closing speed: full calm below, none above (taken at once)
+  calm_dvo0=0.6, calm_dvo1=1.2,       # m/s the lead is faster: same, on a smoothed difference
+  calm_alb0=0.25, calm_alb1=0.5,      # m/s2 lead braking (at once)
+  calm_ala0=0.35, calm_ala1=0.7,      # m/s2 lead accelerating (smoothed)
+  calm_ed0=0.05, calm_ed1=0.10,       # share of the desired gap that is missing (at once)
+  calm_es0=0.08, calm_es1=0.16,       # share of the desired gap in surplus
+  calm_v0=5.0, calm_v1=8.0,           # m/s: not in stop-and-go
+  calm_dl0=0.0, calm_dl1=1.2, calm_tl=4.0,   # m/s, m/s, s: the lead's speed has moved this far from its own recent average (0 = not used)
+  calm_tau=0.8, calm_tin=2.0,         # s: smoothing of the "pulling away" signals; time to return to full calm
+  calm_gvc=0.0,                       # share of the speed-difference response kept while closing in (0 = same as calm_gv)
+  calm_tp=0.0,                        # s: the gap error is judged where it will be this far ahead (authority returns before the edge)
   g_fade_in=0.0, g_fade_out=0.0,      # 1/s: crossfade rates of the stop guidance (0 = switch instantly)
   g_vmin=1.0, g_vlead=4.0, g_lead_b=1.0, g_gap=4.2, g_on0=0.3, g_on1=0.9, g_gain=1.15, g_low_v=3.0, g_low_min=0.25,   # stop guidance: start fading in at 0.3 m/s2 needed, full from 0.9
   # early hand-over: a radar lead that StarPilot does not track yet (its flag waits for the model path and a 0.5 s filter) is given
@@ -145,6 +164,7 @@ class LeadAccel:
     self.src = None; self.vl_prev = None; self.off = 0.0; self.off_t = 0.0
     self.jump = 2.5; self.min_span = 0.0
     self.fresh = True; self.relax = 0.0; self.jumped = False
+    self.calm = 0.0; self.xf = 0.0; self.alf = 0.0; self.vls = 0.0
 
   def update(self, t, d_rel, v_lead, v_ego, dt):
     if self.d_prev is not None and abs(d_rel - self.d_prev - (v_lead - v_ego) * dt) > self.jump:
@@ -165,6 +185,7 @@ class LeadAccel:
     self.buf = []; self.d_prev = None; self.vl_f = None; self.alp = 0.0; self.s_f = None
     self.src = None; self.vl_prev = None; self.off = 0.0
     self.fresh = True; self.relax = 0.0; self.jumped = False
+    self.calm = 0.0; self.xf = 0.0; self.alf = 0.0; self.vls = 0.0
 
 
 class LeadFollow:
@@ -179,6 +200,8 @@ class LeadFollow:
     self.stop_dbg = None
     self.g_mode = False
     self.g_w = 0.0
+    self.g_ramp = [0.0, 0.0]; self._k = 0   # per lead: how far the early (far queue) entry has faded in
+    self._calm_k = [0.0, 0.0]
     self.sd_x = None; self.sd_v = 0.0
     self.e_dbg = {}
     self._vision = False
@@ -299,6 +322,9 @@ class LeadFollow:
     # lead acceleration feed-forward: fully once rolling; at crawl speeds only the part above a noise deadband
     al_ff = ff_w * max(al, 0.0) + (1.0 - ff_w) * min(max(al - P['e_ff_dead_low'], 0.0), P['e_ff_cap_low'])
     a += P['ka_pos'] * al_ff * P['e_ff']
+    if P['noacc_dv'] > 0.0 and a > 0.0 and dv > 0.0 and al < -P['noacc_al0']:
+      # closing in on a lead that is braking: a driver does not press the accelerator, however large the gap still is
+      a *= 1.0 - min(dv / P['noacc_dv'], 1.0) * min((-al - P['noacc_al0']) / max(P['noacc_al1'] - P['noacc_al0'], 0.01), 1.0)
     # not closing in and the lead is not braking hard: a short gap is restored gently, never by braking harder than
     # the lead plus e_open (otherwise the car "builds distance" with a brake check)
     # weights instead of on/off conditions, so radar noise around a threshold cannot make the target chatter
@@ -337,12 +363,23 @@ class LeadFollow:
       # camera-only lead: its acceleration comes from the stock filter, which reads about half of the real braking.
       # A lead that is already clearly slower and still slowing down is treated as heading for a stop.
       enter = enter or (al < -P['g_al_on_vis'] and dv > P['g_dv_vis'] and vl < P['g_vmax'])
+    slow = False
+    if P['g_al_dv'] > 0.0 and not enter and al < -P['g_al_dv'] and dv > P['g_dv'] and vl < P['g_vl_dv']:
+      # a slow lead far ahead that keeps slowing while we come up fast is a queue: plan the stop now, at a steady low
+      # deceleration, instead of waiting until it is nearly standing and then braking hard. This entry fades in.
+      enter = slow = True
     self.g_mode = v > P['g_vmin'] and (enter or (self.g_mode and (al < -P['g_al_off'] or vl < 1.0) and vl < P['g_vmax']))
     # crossfade (as game engines blend animations): the guidance weight moves smoothly instead of switching
     tgt = 1.0 if self.g_mode else 0.0
     rate = P['g_fade_in'] if tgt > self.g_w else P['g_fade_out']
     self.g_w += max(min(tgt - self.g_w, rate * self.dt), -rate * self.dt) if rate > 0.0 else (tgt - self.g_w)
-    if self.g_w > 0.0 and v > P['g_vmin']:
+    k_ = self._k; step = P['g_fade_dv'] * self.dt if P['g_fade_dv'] > 0.0 else 1.0
+    if slow: self.g_ramp[k_] = min(self.g_ramp[k_] + step, 1.0)
+    elif enter: self.g_ramp[k_] = 1.0
+    elif not self.g_mode: self.g_ramp[k_] = 0.0
+    else: self.g_ramp[k_] = min(self.g_ramp[k_] + step, 1.0) if 0.0 < self.g_ramp[k_] < 1.0 else 1.0   # held: finish a fade in progress
+    g_w = self.g_w * self.g_ramp[k_] if self.g_mode else self.g_w
+    if g_w > 0.0 and v > P['g_vmin']:
       d_lead = vl * vl / (2.0 * max(-al, P['g_lead_b'])) if (vl > 0.3 and self.g_mode) else 0.0
       d = s + d_lead - P['g_gap'] - v * P['g_lag'] - P['taper_margin']   # the car answers ~0.3 s late: plan from where it will be
       if P['g_soft'] > 0.0:
@@ -353,9 +390,9 @@ class LeadFollow:
       lowv = min(max(v / P['g_low_v'], P['g_low_min']), 1.0)
       on0, on1 = P['g_on0'] * lowv, P['g_on1'] * lowv
       if b_req >= on0:
-        w = min((b_req - on0) / (on1 - on0), 1.0) * self.g_w
+        w = min((b_req - on0) / (on1 - on0), 1.0) * g_w
         a_g = -b_req * P['g_gain']
-        a = min(a, 0.0) * (1.0 - w) + a_g * w + max(a, 0.0) * (1.0 - self.g_w)
+        a = min(a, 0.0) * (1.0 - w) + a_g * w + max(a, 0.0) * (1.0 - g_w)
         self.stop_dbg = b_req
     if P['taper_v'] > 0.0 and self.g_mode and v < P['taper_v'] and vl < 0.5:
       # the last metre: deceleration fades with speed, as a driver eases off the brake before the car stops
@@ -462,9 +499,34 @@ class LeadFollow:
       else:
         E.relax = max(min(E.relax - P['relax_rate'] * self.dt, s_full - s), 0.0)   # grows back; never more than the real shortfall
       self._relax = E.relax
+    was_fresh = E.fresh or E.jumped
     E.fresh = False; E.jumped = False
     if P['core'] == 'eidm':
-      a, e = self._eidm(s, v, vl, al, t_follow, a_max)
+      self._k = k
+      w_c = 0.0
+      if P['calm'] > 0.0:
+        def rmp(z, z0, z1):
+          u = min(max((z - z0) / max(z1 - z0, 1e-3), 0.0), 1.0)
+          return u * u * (3.0 - 2.0 * u)
+        s_d = max(self.desired_gap(v, t_follow) - self._relax, 0.1)
+        x_c = v - vl
+        k_f = min(self.dt / max(P['calm_tau'], self.dt), 1.0)
+        E.xf += k_f * (x_c - E.xf); E.alf += k_f * (al - E.alf)
+        E.vls += min(self.dt / max(P['calm_tl'], self.dt), 1.0) * (vl - E.vls)
+        if was_fresh: E.xf = x_c; E.alf = al; E.calm = 0.0; E.vls = vl
+        n = max(rmp(x_c, P['calm_dvc0'], P['calm_dvc1']), rmp(-E.xf, P['calm_dvo0'], P['calm_dvo1']),
+                rmp(-al, P['calm_alb0'], P['calm_alb1']), rmp(E.alf, P['calm_ala0'], P['calm_ala1']),
+                rmp((s_d - min(s, s - x_c * P['calm_tp'])) / s_d, P['calm_ed0'], P['calm_ed1']), rmp((max(s, s - E.xf * P['calm_tp']) - s_d) / s_d, P['calm_es0'], P['calm_es1']),
+                1.0 - rmp(v, P['calm_v0'], P['calm_v1']), rmp(abs(vl - E.vls), P['calm_dl0'], P['calm_dl1']) if P['calm_dl0'] > 0.0 else 0.0)
+        tgt = 0.0 if (vision or self.stopped or self.g_mode or self._relax > 0.0) else P['calm'] * (1.0 - n)
+        E.calm = min(tgt, E.calm + self.dt / max(P['calm_tin'], self.dt))
+        w_c = E.calm
+      if w_c > 0.0:
+        a, e = self._eidm(s_d + (s - s_d) * (1.0 - w_c * (1.0 - P['calm_ge'])), v, v - x_c * (1.0 - w_c * (1.0 - (P['calm_gvc'] if (x_c > 0.0 and P['calm_gvc'] > 0.0) else P['calm_gv']))), al * (1.0 - w_c * (1.0 - P['calm_ga'])), t_follow, a_max)
+        e = s - s_d
+      else:
+        a, e = self._eidm(s, v, vl, al, t_follow, a_max)
+      self._calm_k[k] = w_c
     elif P['band']:
       tight_b = P['ff_near'] + (P['ff_tight'] - P['ff_near']) * min(max(1.0 - (s - self.bounds(v, t_follow)[0]) / (P['ff_tight_t'] * max(v, 3.0)), 0.0), 1.0)
       a, e, band_dbg = self._band(s, v, vl, al, tight_b, t_follow, a_max)
@@ -548,6 +610,7 @@ class LeadFollow:
       # the comfort target follows the safety requirement with a margin, so braking starts earlier and gently and the
       # hard bound (fast ramp) rarely has to take over. The bound itself is unchanged.
       a_c = min(a_c, a_s + P['pre_safe'])
+    w_calm = min(self._calm_k[i_] for i_ in range(2) if i_ < len(leads) and leads[i_] is not None) if P['calm'] > 0.0 else 0.0
     # close behind a lead there is no point in accelerating much harder than the lead itself
     if P['acc_over'] > 0.0 and a_c > 0.0 and d['e'] < 0.5 * d['s_des']:
       a_c = min(a_c, max(P['acc_floor'], d['al'] + P['acc_over']))
@@ -653,5 +716,5 @@ class LeadFollow:
         a = bound
     a = max(a, P['a_min'])
     self.a_out = a; self.active = True
-    d.update(a_c=a_c, a_s=a_s, stopped=self.stopped, pre=pre); self.dbg = d
+    d.update(a_c=a_c, a_s=a_s, stopped=self.stopped, pre=pre, calm=w_calm); self.dbg = d
     return a, (self.stopped and not pre and v < P['stop_out_v']), True

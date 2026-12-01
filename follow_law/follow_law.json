@@ -92,5 +92,19 @@
  },
  "early_b": 0.7,
  "relax_rate": 0.5,
- "relax_open": 0.3
+ "relax_open": 0.3,
+ "g_al_dv": 0.5,
+ "g_fade_dv": 1.0,
+ "noacc_dv": 2.0,
+ "calm": 1.0,
+ "calm_gvc": 0.6,
+ "calm_ed0": 0.03,
+ "calm_ed1": 0.12,
+ "calm_tp": 0.7,
+ "calm_tau": 0.4,
+ "calm_dvo0": 0.4,
+ "calm_dvo1": 0.9,
+ "calm_ala0": 0.25,
+ "calm_ala1": 0.55,
+ "calm_ga": 0.5
 }
