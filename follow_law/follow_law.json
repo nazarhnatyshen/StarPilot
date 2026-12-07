@@ -106,5 +106,11 @@
  "calm_dvo1": 0.9,
  "calm_ala0": 0.25,
  "calm_ala1": 0.55,
- "calm_ga": 0.5
+ "calm_ga": 0.5,
+ "ff_hi_v0": 6.0,
+ "ff_hi_v1": 10.0,
+ "j_up_hi": 0.8,
+ "j_dn_pos": 0.8,
+ "j_rel": 3.0,
+ "rel_al": -9.0
 }

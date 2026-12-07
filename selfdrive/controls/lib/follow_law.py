@@ -145,6 +145,11 @@ DEFAULTS = dict(
   band_x_dead=0.3,                    # m/s, opening slower than this is ignored inside the corridor
   band_al_dead=0.3,                   # m/s2, lead acceleration below this is ignored inside the corridor
   j_dn_pos=1.5,                       # m/s3, how fast positive acceleration is reduced (no braking involved)
+  # at speed the lead's small accelerations are followed with a smaller share and a gentler build-up (they are what makes
+  # tight following feel jerky); below ff_hi_v0 (moving off, low speeds) and behind a lead that clearly pulls away nothing changes
+  ff_hi_v0=0.0, ff_hi_v1=0.0,         # m/s: blend range (0 = off)
+  ka_pos_hi=0.0, e_ff_hi=0.0,         # shares used above ff_hi_v1 instead of ka_pos / e_ff (0 = keep)
+  j_up_hi=0.0,                        # m/s3: acceleration build-up above ff_hi_v1 unless the lead is pulling away (0 = keep)
   coast_x=0.0,                        # m/s, if > 0: full lift-off from this closing speed anywhere inside the corridor
   band_open=1,                        # 1: in the near half the gap may open toward the middle; 0: match the lead's speed at once
   band_gain=1.05,                     # margin on the needed deceleration
@@ -321,7 +326,12 @@ class LeadFollow:
     ff_w = min(max((v - P['e_ff_v0']) / max(P['e_ff_v1'] - P['e_ff_v0'], 0.1), 0.0), 1.0)
     # lead acceleration feed-forward: fully once rolling; at crawl speeds only the part above a noise deadband
     al_ff = ff_w * max(al, 0.0) + (1.0 - ff_w) * min(max(al - P['e_ff_dead_low'], 0.0), P['e_ff_cap_low'])
-    a += P['ka_pos'] * al_ff * P['e_ff']
+    ka, eff = P['ka_pos'], P['e_ff']
+    if P['ff_hi_v1'] > 0.0:
+      w_hi = min(max((v - P['ff_hi_v0']) / max(P['ff_hi_v1'] - P['ff_hi_v0'], 0.1), 0.0), 1.0)
+      if P['ka_pos_hi'] > 0.0: ka += (P['ka_pos_hi'] - ka) * w_hi
+      if P['e_ff_hi'] > 0.0: eff += (P['e_ff_hi'] - eff) * w_hi
+    a += ka * al_ff * eff
     if P['noacc_dv'] > 0.0 and a > 0.0 and dv > 0.0 and al < -P['noacc_al0']:
       # closing in on a lead that is braking: a driver does not press the accelerator, however large the gap still is
       a *= 1.0 - min(dv / P['noacc_dv'], 1.0) * min((-al - P['noacc_al0']) / max(P['noacc_al1'] - P['noacc_al0'], 0.01), 1.0)
@@ -337,7 +347,7 @@ class LeadFollow:
       w_open = min(max((deficit - P['e_open_band']) / max(P['e_open_band2'], 0.01), 0.0), 1.0)
       if P['e_open_away'] > 0.0:
         w_open *= min(max((dv + P['e_open_away']) / P['e_open_away'], 0.0), 1.0) * min(max((v - P['e_open_v0']) / max(P['e_open_v1'] - P['e_open_v0'], 0.1), 0.0), 1.0)
-      floor = min(al, 0.0) + P['e_mirror'] * P['ka_pos'] * al_ff - P['e_open'] * w_open   # keep the gap: follow the lead's own speed changes
+      floor = min(al, 0.0) + P['e_mirror'] * ka * al_ff - P['e_open'] * w_open   # keep the gap: follow the lead's own speed changes
       rl = getattr(self, '_relax', 0.0)
       if rl > 0.0 and P['relax_open'] > 0.0:
         # recovering the gap after a take-over: ease off for it, but not while the lead is pulling away by itself
@@ -345,7 +355,7 @@ class LeadFollow:
       if P['e_match']:
         # ...and keep matching its speed: a slow closing speed is answered in proportion instead of being ignored until
         # it crosses e_open_dv (that on/off switch made a brake pulse every few seconds behind a lead that eases off)
-        floor = min(floor, a_match + P['e_mirror'] * P['ka_pos'] * al_ff)
+        floor = min(floor, a_match + P['e_mirror'] * ka * al_ff)
       a = a + w_keep * max(floor - a, 0.0)
       self.e_dbg['floor'] = floor
     # stopping behind a lead that stands or is stopping: constant-deceleration guidance to the standstill gap.
@@ -681,6 +691,10 @@ class LeadFollow:
       jc = P['j_comfort']
       j_dn = min(j_dn, jc + (j_dn - jc) * u_b) if j_dn > jc else j_dn
       j_up = min(j_up, jc + (j_up - jc) * max(u_a, u_b if self.a_out < 0.0 else 0.0)) if j_up > jc else j_up
+      if P['j_up_hi'] > 0.0 and P['ff_hi_v1'] > 0.0 and self.a_out >= 0.0:
+        w_hi = min(max((v - P['ff_hi_v0']) / max(P['ff_hi_v1'] - P['ff_hi_v0'], 0.1), 0.0), 1.0)
+        calm_up = min(j_up, jc) + (P['j_up_hi'] - min(j_up, jc)) * w_hi
+        j_up = min(j_up, calm_up + (j_up - calm_up) * u_a) if j_up > calm_up else j_up
       if P['j_rel'] > 0.0 and self.a_out < 0.0 and d['al'] > P['rel_al']:
         # a driver lets go of the brake as soon as the lead stops braking and we are no longer catching up
         u_r = min(max((vl - v + P['rel_dv0']) / P['rel_dv1'], 0.0), 1.0)
