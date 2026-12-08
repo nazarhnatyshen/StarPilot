@@ -130,6 +130,10 @@ DEFAULTS = dict(
   # Until StarPilot confirms the lead the law may brake no harder than early_a (a phantom radar object then costs only a
   # light, short slow-down), and the lead must have been there for early_t seconds (drops single-sample radar flicker).
   early_b=0.0, early_b_off=0.3, early_gap=3.5, early_a=-1.2, early_t=0.2, early_j=1.2,   # early_j: how fast (m/s3) that light braking may build up
+  early_cam=0.0,                      # > 0: a camera-only lead with at least this probability may start that light braking too
+  early_al=0.0, early_al_cap=1.5,     # 1: the need counts the lead's own deceleration (up to early_al_cap), also when the lead will stop first
+  cruise_slack=0.0,                  # m/s2 (read by the planner hook): at the set speed the stock plan may brake at most this much harder than the set speed asks (0 = stock decides, as before)
+  g_on0_vis=0.0, g_on1_vis=0.0,      # m/s2: stop-guidance thresholds for a camera-only lead (0 = the same as for a radar lead)
   # gap relaxation: when the law takes over, or the car ahead is replaced by a closer one (cut-in), and we are not closing
   # in fast, the wanted gap starts at the present gap and grows back to the mode's gap at relax_rate m/s - the gap is
   # opened by easing off, not by braking for it. Never below s0 + relax_tmin seconds, at most relax_frac of the gap. 0 = off
@@ -398,7 +402,9 @@ class LeadFollow:
         d = min(max(d, v * v / (2.0 * P['g_soft'])), max(d_far, d))
       b_req = v * v / (2.0 * max(d, 0.5))
       lowv = min(max(v / P['g_low_v'], P['g_low_min']), 1.0)
-      on0, on1 = P['g_on0'] * lowv, P['g_on1'] * lowv
+      # a camera-only lead reads faster than it is, so its needed deceleration is understated: it may keep earlier thresholds
+      vis = self._vision and P['g_on1_vis'] > 0.0
+      on0, on1 = (P['g_on0_vis'] if vis else P['g_on0']) * lowv, (P['g_on1_vis'] if vis else P['g_on1']) * lowv
       if b_req >= on0:
         w = min((b_req - on0) / (on1 - on0), 1.0) * g_w
         a_g = -b_req * P['g_gain']

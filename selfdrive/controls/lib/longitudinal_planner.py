@@ -3249,11 +3249,24 @@ class LongitudinalPlanner:
     b_on = float(P.get('early_b', 0.0))
     need = 0.0
     if b_on > 0.0:
+      cam = float(P.get('early_cam', 0.0)); use_al = float(P.get('early_al', 0.0)) > 0.0
+      g0 = float(P.get('early_gap', 3.5))
       for lead in (self.lead_one, self.lead_two):
-        if lead.status and lead.radar:
-          closing = v_ego - max(float(lead.vLead), 0.0)
+        if lead.status and (lead.radar or (cam > 0.0 and float(getattr(lead, 'modelProb', 0.0)) >= cam)):
+          vl = max(float(lead.vLead), 0.0)
+          closing = v_ego - vl
           if closing > 0.5:
-            need = max(need, closing * closing / (2.0 * max(float(lead.dRel) - float(P.get('early_gap', 3.5)), 1.0)))
+            n = closing * closing / (2.0 * max(float(lead.dRel) - g0, 1.0))
+            al = float(lead.aLeadK)
+            if use_al and al < -0.3 and vl > 0.3:
+              # the lead is braking: match its deceleration on top of closing the speed difference, or, when it will
+              # stand before we have matched it, stop behind the place where it stops
+              dec = min(-al, float(P.get('early_al_cap', 1.5)))
+              if closing / max(n, 1e-3) > vl / dec:
+                n = v_ego * v_ego / (2.0 * max(float(lead.dRel) + vl * vl / (2.0 * dec) - g0, 1.0))
+              else:
+                n += dec
+            need = max(need, n)
     on = getattr(self, '_follow_law_early_on', False)
     self._follow_law_early_on = b_on > 0.0 and (need >= b_on or (on and need >= float(P.get('early_b_off', 0.3))))
     self._follow_law_early_n = getattr(self, '_follow_law_early_n', 0) + 1 if self._follow_law_early_on else 0
@@ -3315,7 +3328,14 @@ class LongitudinalPlanner:
     cruise_err = float(v_cruise) - v_ego
     a_cap = min(accel_max, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN))
     if self.mpc.source == 'cruise' and cruise_err < 1.0:
-      a_cap = min(a_cap, stock_a) if cruise_err > 0.0 else stock_a   # at or above the set speed the stock cruise plan decides
+      # at or above the set speed the stock cruise plan decides
+      stock_cap = stock_a
+      slack = float(self.follow_law.P.get('cruise_slack', 0.0))
+      if slack > 0.0:
+        # ...but its solver also starts braking for a far lead while its source still reads 'cruise'. That reaction
+        # belongs to the law, so the stock plan may brake only this much harder than the set speed itself asks.
+        stock_cap = max(stock_a, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN) - slack)
+      a_cap = min(a_cap, stock_cap) if cruise_err > 0.0 else stock_cap
     a, stop, _ = self.follow_law.update(now_t, v_ego, leads, float(plan.tFollow), float(accel_max),
                                         a_cap=float(a_cap), a_prev=prev_a, mode=pers)
     if early:
