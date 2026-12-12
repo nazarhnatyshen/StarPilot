@@ -82,6 +82,10 @@ DEFAULTS = dict(
   e_vmin_close=0.0,                   # m/s: same floor when closing in (damping at crawl speeds)
   e_vmin=3.0, e_s0_frac=0.7,          # anticipation speed floor (m/s) for a lead pulling away; floor of s* as a share of s0
   hold_j=0.0, hold_al=0.5,            # m/s3, m/s2: brake release rate while the lead still brakes harder than hold_al (0 = off)
+  # the brake is let go faster the further the command is below what the law itself asks for: from rel_s0 m/s2 of difference
+  # the release rate rises from the comfort rate to rel_sj m/s3 at rel_s0 + rel_s1 (0 = off). Without it a hard brake is
+  # released at the comfort rate while we are still closing in slowly, and the car ends up several km/h below the lead.
+  rel_s0=0.4, rel_s1=0.0, rel_sj=3.0,
   e_open_band=0.0, e_open_band2=0.01,  # a deficit below band is not restored by braking; full e_open from band + band2
   # lead source changes (radar <-> camera) and track jumps: the own lead-acceleration estimate must not read the step
   # in reported speed as braking. sw_guard=0 keeps the old behaviour.
@@ -134,6 +138,12 @@ DEFAULTS = dict(
   early_al=0.0, early_al_cap=1.5,     # 1: the need counts the lead's own deceleration (up to early_al_cap), also when the lead will stop first
   cruise_slack=0.0,                  # m/s2 (read by the planner hook): at the set speed the stock plan may brake at most this much harder than the set speed asks (0 = stock decides, as before)
   g_on0_vis=0.0, g_on1_vis=0.0,      # m/s2: stop-guidance thresholds for a camera-only lead (0 = the same as for a radar lead)
+  # camera speed collapse: a standing car that only the camera sees is first reported as moving, and its speed reading then
+  # falls faster than any car brakes (the estimate is converging on zero). While that goes on the lead is taken as stopping
+  # hard, so braking starts before the radar confirms it. vc_on = slope threshold in m/s2 over vc_win seconds (0 = off);
+  # only for a lead already slower than vc_vl and at least vc_dv slower than us, when stopping behind it needs vc_need;
+  # held for vc_hold seconds after the last such sample; this rule alone brakes no harder than vc_cap, built up at vc_j.
+  vc_on=0.0, vc_win=0.6, vc_vl=12.5, vc_dv=6.0, vc_need=1.5, vc_al=4.0, vc_cap=2.5, vc_hold=1.0, vc_j=3.5, vc_prob=0.5,
   # gap relaxation: when the law takes over, or the car ahead is replaced by a closer one (cut-in), and we are not closing
   # in fast, the wanted gap starts at the present gap and grows back to the mode's gap at relax_rate m/s - the gap is
   # opened by easing off, not by braking for it. Never below s0 + relax_tmin seconds, at most relax_frac of the gap. 0 = off
@@ -214,6 +224,7 @@ class LeadFollow:
     self.sd_x = None; self.sd_v = 0.0
     self.e_dbg = {}
     self._vision = False
+    self.vc_buf = [[], []]; self.vc_t = [None, None]; self.vc_a = [None, None]; self.vc_active = False
     self.as_f = 99.0
     self.go_t = None
     self._p_cur = None; self._p_base = None; self._p_mode = {}
@@ -546,6 +557,8 @@ class LeadFollow:
     elif P['band']:
       tight_b = P['ff_near'] + (P['ff_tight'] - P['ff_near']) * min(max(1.0 - (s - self.bounds(v, t_follow)[0]) / (P['ff_tight_t'] * max(v, 3.0)), 0.0), 1.0)
       a, e, band_dbg = self._band(s, v, vl, al, tight_b, t_follow, a_max)
+    if vision and self.vc_a[k] is not None:
+      a = min(a, self.vc_a[k])                  # camera speed collapse: see cam_feed
     al_b = min(al_raw, 0.0)
     a_need = -dvc * dvc / (2.0 * e) if e > 0.0 else 0.0
     a_free = a_rel
@@ -573,6 +586,37 @@ class LeadFollow:
     d = dict(e=e, s_des=s_des, al=al, v_tgt=v_tgt, a_need=a_need, a_req=a_req, a_free=a_free); d.update(band_dbg)
     d.update(getattr(self, 'e_dbg', {}))
     return a, a_safe, d
+
+  def cam_feed(self, t, v, leads):
+    """Camera speed-collapse detector. Fed every planner cycle with the raw leads (d_rel, v_lead, a_lead, radar, prob) or None,
+    also while the law is not in control, so it needs no warm-up when it takes over. Returns True while it asks for braking."""
+    P = self.P
+    self.vc_active = False
+    for k in range(2):
+      L = leads[k] if k < len(leads) else None
+      self.vc_a[k] = None
+      if P['vc_on'] <= 0.0 or L is None or L[3] or (len(L) > 4 and L[4] < P['vc_prob']):
+        self.vc_buf[k] = []; self.vc_t[k] = None
+        continue
+      s, vl = L[0], max(L[1], 0.0)
+      B = self.vc_buf[k]
+      B.append((t, vl))
+      while B and t - B[0][0] > P['vc_win'] + 1e-6:
+        B.pop(0)
+      nb = len(B)
+      need = v * v / (2.0 * max(s + vl * vl / (2.0 * P['vc_al']) - P['g_gap'] - v * P['g_lag'], 0.5))
+      if nb >= 6 and t - B[0][0] >= P['vc_win'] - self.dt - 1e-6:
+        mt = sum(x[0] for x in B) / nb; mv = sum(x[1] for x in B) / nb
+        den = sum((x[0] - mt) ** 2 for x in B)
+        slope = sum((x[0] - mt) * (x[1] - mv) for x in B) / den if den > 1e-9 else 0.0
+        if slope <= -P['vc_on'] and vl < P['vc_vl'] and v - vl >= P['vc_dv'] and need >= P['vc_need']:
+          self.vc_t[k] = t
+      if self.vc_t[k] is not None:
+        if t - self.vc_t[k] <= P['vc_hold'] and v - vl >= 0.5 * P['vc_dv'] and vl < P['vc_vl'] + 2.0:
+          self.vc_a[k] = -min(need * P['g_gain'], P['vc_cap']); self.vc_active = True
+        else:
+          self.vc_t[k] = None
+    return self.vc_active
 
   def update(self, t, v, leads, t_follow, a_max, a_cap=99.0, a_prev=None, standstill=False, mode=0):
     """leads: list of up to two (d_rel, v_lead, a_lead_stock) or None. a_cap: acceleration of the cruise/no-lead plan.
@@ -705,6 +749,9 @@ class LeadFollow:
         # a driver lets go of the brake as soon as the lead stops braking and we are no longer catching up
         u_r = min(max((vl - v + P['rel_dv0']) / P['rel_dv1'], 0.0), 1.0)
         j_up = max(j_up, jc + (P['j_rel'] - jc) * u_r)
+      if P['rel_s1'] > 0.0 and self.a_out < 0.0 and a_c > self.a_out:
+        u_s = min(max((a_c - self.a_out - P['rel_s0']) / P['rel_s1'], 0.0), 1.0)
+        j_up = max(j_up, jc + (P['rel_sj'] - jc) * u_s)
       # the rate also grows with the difference instead of jumping at j_gate
       gap_w = min(abs(a_c - self.a_out) / max(P['j_gate'], 0.01), 1.0)
       r_dn = P['j_fine'] + (j_dn - P['j_fine']) * gap_w; r_up = P['j_fine'] + (j_up - P['j_fine']) * gap_w

@@ -3282,11 +3282,15 @@ class LongitudinalPlanner:
                   getattr(plan, 'stopSignConfirmed', False))
     leads = []
     early = False
+    # camera speed-collapse detector: fed every cycle, so it is ready the moment the law is needed
+    vc = self._follow_law_enabled(now_t) and self.follow_law.cam_feed(now_t, v_ego, [
+      (float(l.dRel), float(l.vLead), float(l.aLeadK), int(bool(l.radar)), float(getattr(l, 'modelProb', 0.0))) if l.status else None
+      for l in (self.lead_one, self.lead_two)])
     if not lead_control_active:
       # StarPilot's tracking flag comes 0.5 s after the lead, and later still while the lead is beyond the end of the
       # model's path. A radar lead we are closing in on is handed to the law at once when reaching it comfortably
       # already needs braking, so the braking starts earlier and stays lower.
-      lead_control_active = early = self._follow_law_early(v_ego)
+      lead_control_active = early = bool(self._follow_law_early(v_ego) or vc)
     else:
       self._follow_law_early_on = False; self._follow_law_early_n = 0
     if lead_control_active:
@@ -3340,8 +3344,11 @@ class LongitudinalPlanner:
                                         a_cap=float(a_cap), a_prev=prev_a, mode=pers)
     if early:
       # not confirmed by StarPilot yet: light braking only; the law's own state follows what is really commanded
-      a = max(float(a), min(float(self.follow_law.P.get('early_a', -1.2)), float(prev_a)),
-              float(prev_a) - float(self.follow_law.P.get('early_j', 1.2)) * self.dt)
+      e_a = float(self.follow_law.P.get('early_a', -1.2)); e_j = float(self.follow_law.P.get('early_j', 1.2))
+      if vc:
+        # the camera's speed reading of the lead is collapsing: a standing car is being revealed, firmer braking is allowed
+        e_a = min(e_a, -float(self.follow_law.P.get('vc_cap', 2.5))); e_j = max(e_j, float(self.follow_law.P.get('vc_j', 3.5)))
+      a = max(float(a), min(e_a, float(prev_a)), float(prev_a) - e_j * self.dt)
       self.follow_law.a_out = a
     if both:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
