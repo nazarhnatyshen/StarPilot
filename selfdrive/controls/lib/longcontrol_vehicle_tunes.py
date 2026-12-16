@@ -145,6 +145,7 @@ class LongControlVehicleTuning:
     )
     self.follow_law_force = None
     self.follow_law_full_bypass = False
+    self.follow_law_rel_tau = None       # s: with the follow law on, time constant of the target filter while the brake is being released (None = stock 0.32)
     self._follow_law_on = False
     self._follow_law_frame = 0
     # light standstill hold behind a lead (opt-in: a number in /data/follow_law_hold, e.g. -0.8). The Toyota interface raises the
@@ -414,6 +415,15 @@ class LongControlVehicleTuning:
       self.toyota_sienna_filtered_a_target = float(a_target)
       self.toyota_sienna_target_filter_initialized = True
       return a_target
+
+    rel_tau = self.follow_law_rel_tau
+    if (rel_tau is not None and a_target <= 0.0 and self.toyota_sienna_target_filter_initialized and
+        a_target > self.toyota_sienna_filtered_a_target and self.follow_law_bypass(leads)):
+      # brake release with the own follow law on: the law already limits how fast its output rises, a second low-pass
+      # only makes the car keep braking after the law has let go
+      alpha = DT_CTRL / (rel_tau + DT_CTRL)
+      self.toyota_sienna_filtered_a_target += alpha * (float(a_target) - self.toyota_sienna_filtered_a_target)
+      return self.toyota_sienna_filtered_a_target
 
     comfort_lead = None
     if leads:

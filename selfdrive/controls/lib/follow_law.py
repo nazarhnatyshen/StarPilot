@@ -86,6 +86,12 @@ DEFAULTS = dict(
   # the release rate rises from the comfort rate to rel_sj m/s3 at rel_s0 + rel_s1 (0 = off). Without it a hard brake is
   # released at the comfort rate while we are still closing in slowly, and the car ends up several km/h below the lead.
   rel_s0=0.4, rel_s1=0.0, rel_sj=3.0,
+  # predicted speed match: the car answers a released brake about 0.8 s late (controller filter and brake hydraulics), so a
+  # release that starts when the speeds are already equal ends several km/h below the lead. The closing speed is therefore
+  # judged where it will be pl_t seconds ahead if both cars keep their present acceleration (ours measured from our own
+  # speed, the lead's positive part counted up to pl_al). From there on the law brakes no harder than plain speed matching
+  # and at least lets the car roll on lift-off regen (pl_coast) instead of braking to restore the gap. 0 = off
+  pl_t=0.0, pl_w=0.6, pl_al=1.0, pl_win=0.3, pl_coast=1, pl_alb=0.0,
   e_open_band=0.0, e_open_band2=0.01,  # a deficit below band is not restored by braking; full e_open from band + band2
   # lead source changes (radar <-> camera) and track jumps: the own lead-acceleration estimate must not read the step
   # in reported speed as braking. sw_guard=0 keeps the old behaviour.
@@ -229,6 +235,7 @@ class LeadFollow:
     self.go_t = None
     self._p_cur = None; self._p_base = None; self._p_mode = {}
     self.go_cnt2 = 0
+    self.v_buf = []; self.a_ego = 0.0
 
   def desired_gap(self, v, t_follow):
     """The driver's own measured gap, or the selected mode's present nominal gap where that is wider."""
@@ -357,7 +364,14 @@ class LeadFollow:
     w_al = min(max((al + 2.0 * P['brake_on'] + 0.3) / 0.3, 0.0), 1.0) if P['e_smooth'] else float(al > -P['brake_on'] * 2.0)
     w_keep = w_dv * w_al
     self.e_dbg = dict(a_idm=a_idm, a_cah=a_cah, dv=dv, w_keep=w_keep, a_pre=a, al_e=al, z=z)
-    if w_keep > 0.0:
+    w_pl = 0.0
+    if P['pl_t'] > 0.0 and w_dv < 1.0:
+      # still closing in now, but not any more pl_t seconds ahead: begin the release now
+      dv_p = dv + (self.a_ego - min(al, P['pl_al'])) * P['pl_t']
+      w_alp = min(max((al + P['pl_alb'] + 0.3) / 0.3, 0.0), 1.0) if P['pl_alb'] > 0.0 else w_al
+      w_pl = min(max((P['e_open_dv'] + P['pl_w'] - dv_p) / max(P['pl_w'], 0.05), 0.0), 1.0) * w_alp
+      self.e_dbg['w_pl'] = w_pl
+    if w_keep > 0.0 or w_pl > 0.0:
       deficit = 1.0 - s / max(s_des, 0.1)                # share of the desired gap that is missing
       w_open = min(max((deficit - P['e_open_band']) / max(P['e_open_band2'], 0.01), 0.0), 1.0)
       if P['e_open_away'] > 0.0:
@@ -372,6 +386,9 @@ class LeadFollow:
         # it crosses e_open_dv (that on/off switch made a brake pulse every few seconds behind a lead that eases off)
         floor = min(floor, a_match + P['e_mirror'] * ka * al_ff)
       a = a + w_keep * max(floor - a, 0.0)
+      if w_pl > w_keep:
+        fl = min(floor, self.coast_accel(v)) if P['pl_coast'] else floor
+        a = a + (w_pl - w_keep) * max(fl - a, 0.0)
       self.e_dbg['floor'] = floor
     # stopping behind a lead that stands or is stopping: constant-deceleration guidance to the standstill gap.
     # If we follow it exactly the needed deceleration stays constant, so the braking is linear.
@@ -629,6 +646,19 @@ class LeadFollow:
       self._p_mode[m] = dict(self._p_base, **{k: x for k, x in ov.items() if k in DEFAULTS and not k.startswith('mode_')}) if ov else self._p_base
     self.P = self._p_cur = self._p_mode[m]
     P = self.P
+    if P['pl_t'] > 0.0:
+      # own acceleration: least-squares slope of own speed over pl_win seconds (what the car really does, not the command)
+      B = self.v_buf
+      if B and (t - B[-1][0] > 0.2 or t < B[-1][0]): B.clear()
+      B.append((t, v))
+      while B and t - B[0][0] > P['pl_win'] + 1e-6: B.pop(0)
+      nb = len(B)
+      if nb >= 4:
+        mt = sum(x[0] for x in B) / nb; mv = sum(x[1] for x in B) / nb
+        den = sum((x[0] - mt) ** 2 for x in B)
+        self.a_ego = sum((x[0] - mt) * (x[1] - mv) for x in B) / den if den > 1e-9 else 0.0
+      else:
+        self.a_ego = min(self.a_out, 0.0)
     res = []
     self._lead0_res = None
     for k in range(2):
