@@ -21,6 +21,7 @@ from opendbc.car import structs
 from openpilot.cereal import log
 from opendbc.car.toyota.values import CAR, EPS_SCALE, ToyotaFlags, ToyotaSafetyFlags
 from openpilot.common.realtime import DT_CTRL
+from openpilot.starpilot.longitudinal.follow_law_output import FollowLawOutput
 
 
 COROLLA = str(CAR.TOYOTA_COROLLA_TSS2)
@@ -201,6 +202,7 @@ class ToyotaOutputPolicy:
     if not eligible(cp):
       raise ValueError('unsupported Toyota longitudinal controller')
     self.corolla = str(cp.carFingerprint) == COROLLA
+    self.follow_law = FollowLawOutput()
     self.corolla_gas = corolla_gas(cp)
     self.creep_frames = 0
     self.go_frames = 0
@@ -323,6 +325,12 @@ class ToyotaOutputPolicy:
     if should_stop:
       self.reset()
       return target
+    law_on = self.follow_law.on(leads)
+    if target > 0.0 and law_on:
+      # Own follow law: a low-pass or a launch cap on a positive target only delays pulling away behind a lead.
+      self.filtered_target = target
+      self.initialized = True
+      return target
     centered = [lead for lead in leads if lead.present and abs(lead.lateral_m) <= 1.75 and lead.distance_m > 0.0]
     lead = min(centered, key=lambda item: item.distance_m) if centered else None
     comfort = False
@@ -352,7 +360,7 @@ class ToyotaOutputPolicy:
     else:
       tau = 0.24 if target < self.filtered_target else 0.32
       self.filtered_target += DT_CTRL / (tau + DT_CTRL) * (target - self.filtered_target)
-    return self._cap_sienna_departure(self.filtered_target, speed, leads)
+    return self.filtered_target if law_on else self._cap_sienna_departure(self.filtered_target, speed, leads)
 
   @staticmethod
   def _cap_sienna_departure(target: float, speed: float, leads: tuple[Lead, ...]) -> float:

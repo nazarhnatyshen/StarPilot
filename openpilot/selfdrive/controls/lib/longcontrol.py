@@ -114,6 +114,12 @@ class LongControl:
         output_accel -= self.stopping_decel_rate * DT_CTRL  # m/s^2/s while trying to stop
       if self.extension is not None:
         output_accel = self.extension.stopping_output(output_accel, a_target, should_stop, CS)
+        toyota_output = getattr(self.extension, 'toyota_output', None)
+        law_out = getattr(toyota_output, 'follow_law', None)
+        if law_out is not None and not toyota_output.corolla:
+          held = law_out.light_hold(output_accel, should_stop, CS.vEgo, self.stop_accel, context.leads)
+          if held is not None:
+            output_accel = held
       if (context.force_stop_braking and self.extension is not None and self.extension.force_stop_distance_braking and
           should_stop and not CS.standstill and CS.vEgo > .3 and math.isfinite(a_target)):
         output_accel = min(a_target, 0.0)

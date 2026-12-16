@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import json
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -15,6 +17,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.follow_law import LeadFollow
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.personality_accel_boost import PersonalityAccelBoost
 from openpilot.starpilot.longitudinal.encouragement import Encouragement
@@ -140,10 +143,37 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
   return float(min(target_accel, max_accel)) if speed_step or downhill_error is not None else target_accel
 
 
+# Own lead-following law (selfdrive/controls/lib/follow_law.py). Off unless the flag file exists, so the stock
+# behaviour is untouched by default; an optional JSON file overrides its parameters without a restart.
+FOLLOW_LAW_FLAG = "/data/follow_law_on"
+FOLLOW_LAW_PARAMS = "/data/follow_law.json"
+FOLLOW_LAW_CRUISE_GAIN = 0.6        # 1/s, acceleration toward the set speed while a lead is present
+FOLLOW_LAW_CRUISE_MIN = -1.2        # m/s2, strongest braking for the set speed from the simple cruise bound
+FOLLOW_LAW_HANDOFF_JERK = 3.0       # m/s3, how fast acceleration may rise right after the law lets go
+FOLLOW_LAW_HANDOFF_TIME = 1.5       # s
+# A stop requested by the stock plan for another reason (light, sign, model) is handed back only when there is room
+# for it between us and the lead; with the lead close, the lead itself is what we stop behind.
+FOLLOW_LAW_HANDBACK_GAP = 15.0      # m
+FOLLOW_LAW_HANDBACK_T = 1.5         # s
+# Total (longitudinal + lateral) acceleration allowed to the law in turns: the table of the StarPilot version the law was
+# tuned and road-tested on (4a553da9). The stock table here allows only 1.7 m/s2 below 20 m/s, which would cap every launch.
+FOLLOW_LAW_A_TOTAL_BP = [0., 20., 40.]
+FOLLOW_LAW_A_TOTAL_V = [3.5, 3.5, 3.2]
+
+
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL, clock_ns: Callable[[], int] = time.monotonic_ns, *,
                developer_tuning=None, navigation_slowdown_percent: int = DEFAULT_SLOWDOWN_PERCENT, downhill_surplus_mps: float = 0.):
     self.CP = CP
+    self.follow_law = LeadFollow(dt=dt)
+    self.follow_law_force = None      # tests / replay: True or False overrides the flag file
+    self.follow_law_on = False
+    self.follow_law_active = False
+    self._follow_law_check_t = -1e9
+    self._follow_law_params_mtime = None
+    self._follow_law_release_t = -1e9
+    self._follow_law_last_out = 0.0
+    self.follow_law_gap_offset = None  # m, taken off the measured lead distance ("gap_offset" in the JSON); None = the saved extra stopped gap
     # Tesla: hold the true speed at which the car's own dash shows the set speed, learned per car (dash_speed.py)
     self.dash_speed = (tesla_dash_speed.DashSpeed(tesla_dash_speed.car_key(CP), now_s=clock_ns() * 1e-9)
                        if tesla_dash_speed.enabled(CP) else None)
@@ -742,6 +772,17 @@ class LongitudinalPlanner:
     if model_y_no_lead_takeoff and not reset_state and not self.output_should_stop and abs(v_ego) <= MIN_ALLOW_THROTTLE_SPEED:
       # Cruise can be preloaded while CEM holds the brakes. Ramp from the published target when it releases.
       output_a_target = min(output_a_target, max(0., a_prev) + J_CRUISE_VALS[0] * self.dt)
+    # Own follow law. Its inputs are the ones the stock lead solver used this cycle: its follow time, its acceleration
+    # ceiling (the applied profile or the selected curve; limited in turns below), and the effective cruise speed.
+    law_accel_max = acceleration_cap if acceleration_cap is not None else get_max_accel(v_ego, faster_takeoffs)
+    law_a_total = np.interp(v_ego, FOLLOW_LAW_A_TOTAL_BP, FOLLOW_LAW_A_TOTAL_V)
+    law_a_y = v_ego ** 2 * steer_angle_without_offset * CV.DEG_TO_RAD / (self.CP.steerRatio * self.CP.wheelbase)
+    law_accel_max = min(law_accel_max, math.sqrt(max(law_a_total ** 2 - law_a_y ** 2, 0.)))
+    output_a_target, self.output_should_stop = self._follow_law_step(
+      sm, sample_now_ns * 1e-9, float(v_ego), float(v_cruise), float(law_accel_max),
+      bool(reset_state or sm['controlsState'].forceDecel),
+      float(output_a_target), bool(self.output_should_stop), float(a_prev),
+      float(selected_profiles.extra_stopped_gap_m) if profile_eligible and selected_profiles is not None else 0.0)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, 0. if downhill_error is not None else accel_ceiling)
 
     self.extra_boost_mps2 = 0.
@@ -749,6 +790,160 @@ class LongitudinalPlanner:
       self.extra_boost_mps2 = max(0., min(self.output_a_target, extra_boost_ceiling) - without_extra_boost)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+  def _follow_law_enabled(self, now_t):
+    if self.follow_law_force is not None:
+      return bool(self.follow_law_force)
+    if now_t - self._follow_law_check_t > 1.0:
+      self._follow_law_check_t = now_t
+      try:
+        self.follow_law_on = os.path.exists(FOLLOW_LAW_FLAG)
+        mtime = os.path.getmtime(FOLLOW_LAW_PARAMS) if os.path.exists(FOLLOW_LAW_PARAMS) else None
+        if mtime != self._follow_law_params_mtime:
+          self._follow_law_params_mtime = mtime
+          overrides = {}
+          self.follow_law_gap_offset = None
+          if mtime is not None:
+            with open(FOLLOW_LAW_PARAMS) as f:
+              loaded = json.load(f)
+            overrides = {k: v for k, v in loaded.items() if k in self.follow_law.P}
+            if type(loaded.get('gap_offset')) in (int, float) and 0.0 <= loaded['gap_offset'] <= 3.0:
+              self.follow_law_gap_offset = float(loaded['gap_offset'])
+          fresh = LeadFollow(overrides, dt=self.dt)
+          self.follow_law.P = fresh.P
+      except Exception:
+        self.follow_law_on = False
+    return self.follow_law_on
+
+  def _follow_law_early(self, v_ego, leads_raw):
+    """A radar lead we close in on is handed to the law before it is confirmed, with light braking only, when reaching it
+    comfortably already needs braking (and a camera lead too, with early_cam). Returns True once that holds for early_t."""
+    P = self.follow_law.P
+    b_on = float(P.get('early_b', 0.0))
+    need = 0.0
+    if b_on > 0.0:
+      cam = float(P.get('early_cam', 0.0)); use_al = float(P.get('early_al', 0.0)) > 0.0
+      g0 = float(P.get('early_gap', 3.5))
+      for lead in leads_raw:
+        if lead.present and (lead.radar or (cam > 0.0 and float(getattr(lead, 'modelProb', 0.0)) >= cam)):
+          vl = max(float(lead.vLead), 0.0)
+          closing = v_ego - vl
+          if closing > 0.5:
+            n = closing * closing / (2.0 * max(float(lead.dRel) - g0, 1.0))
+            al = float(lead.aLeadK)
+            if use_al and al < -0.3 and vl > 0.3:
+              dec = min(-al, float(P.get('early_al_cap', 1.5)))
+              if closing / max(n, 1e-3) > vl / dec:
+                n = v_ego * v_ego / (2.0 * max(float(lead.dRel) + vl * vl / (2.0 * dec) - g0, 1.0))
+              else:
+                n += dec
+            need = max(need, n)
+    on = getattr(self, '_follow_law_early_on', False)
+    self._follow_law_early_on = b_on > 0.0 and (need >= b_on or (on and need >= float(P.get('early_b_off', 0.3))))
+    self._follow_law_early_n = getattr(self, '_follow_law_early_n', 0) + 1 if self._follow_law_early_on else 0
+    return self._follow_law_early_on and self._follow_law_early_n * self.dt >= float(P.get('early_t', 0.2))
+
+  def _follow_law_tracking(self, leads_raw, now_t):
+    """Stand-in for the lead confirmation of the StarPilot version the law was tuned on (its trackingLead came about
+    track_t after a lead appeared). track_t = 0 hands every present lead to the law at once."""
+    track_t = float(self.follow_law.P.get('track_t', 0.0))
+    present = any(lead.present for lead in leads_raw)
+    if not present:
+      self._follow_law_seen_t = None
+      return False
+    if getattr(self, '_follow_law_seen_t', None) is None:
+      self._follow_law_seen_t = now_t
+    return now_t - self._follow_law_seen_t >= track_t
+
+  def _follow_law_step(self, sm, now_t, v_ego, v_cruise, accel_max, inactive, stock_a, stock_stop, prev_a, extra_gap):
+    """Replace the stock reaction to a lead by the follow law. Returns (a_target, should_stop).
+    Without a lead, in Experimental mode, while a stop is being forced or when the law is switched off this
+    returns the stock values unchanged."""
+    forced = bool(self.force_stop_plan.forcing or self.force_stop_plan.should_stop)
+    radar = sm['radarState']
+    leads_raw = (radar.leadOne, radar.leadTwo)
+    enabled = self._follow_law_enabled(now_t)
+    # The law was calibrated on distances already reduced by the old "increased stopped distance" setting, at every speed.
+    # "gap_offset" in the JSON keeps that; without it the extra stopped gap saved in this version is used the same way.
+    if self.follow_law_gap_offset is not None:
+      extra_gap = self.follow_law_gap_offset
+    extra_gap = extra_gap if math.isfinite(extra_gap) and 0.0 < extra_gap <= 3.048 else 0.0
+    # camera speed-collapse detector: fed every cycle, so it is ready the moment the law is needed
+    vc = enabled and self.follow_law.cam_feed(now_t, v_ego, [
+      (max(float(l.dRel) - extra_gap, 0.0), float(l.vLead), float(l.aLeadK), int(bool(l.radar)), float(getattr(l, 'modelProb', 0.0)))
+      if l.present else None for l in leads_raw])
+    early = False
+    tracked = self._follow_law_tracking(leads_raw, now_t)
+    if not tracked:
+      tracked = early = bool(self._follow_law_early(v_ego, leads_raw) or vc)
+    else:
+      self._follow_law_early_on = False; self._follow_law_early_n = 0
+    leads = [(max(float(lead.dRel) - extra_gap, 0.0), float(lead.vLead), float(lead.aLeadK), int(bool(lead.radar)))
+             if (lead.present and tracked) else None for lead in leads_raw]
+    experimental_mode = bool(sm['selfdriveState'].experimentalMode)
+    # While StarPilot is forcing a stop (red light, stop sign) the stock plan used to drive alone, also behind a queue.
+    # With forced_min the law keeps running there and the harder of the two brakings is used.
+    forced_min = bool(self.follow_law.P.get('forced_min', 0))
+    lead_sources = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+    handback = bool(stock_stop and self.mpc.source not in lead_sources and radar.leadOne.present and
+                    float(radar.leadOne.dRel) - extra_gap > max(FOLLOW_LAW_HANDBACK_GAP, FOLLOW_LAW_HANDBACK_T * v_ego))
+    both = forced_min and (forced or handback)
+    use = (
+      enabled and not experimental_mode and not inactive and
+      any(l is not None for l in leads) and ((not forced and not handback) or both)
+    )
+    if not use:
+      if self.follow_law_active:
+        self._follow_law_release_t = now_t
+      self.follow_law_active = False
+      self.follow_law.update(now_t, v_ego, [], 0.0, 0.0)
+      out = stock_a
+      # right after the law lets go, do not let the stock plan jump the acceleration up
+      if now_t - self._follow_law_release_t < FOLLOW_LAW_HANDOFF_TIME and not inactive:
+        out = min(out, self._follow_law_last_out + FOLLOW_LAW_HANDOFF_JERK * self.dt)
+      self._follow_law_last_out = out
+      return out, stock_stop
+
+    # behind a lead that pulls away the acceleration ceiling of the aggressive mode may be raised by acc_boost
+    # (1 = as set), never above 2 m/s2; the other modes keep their own ceiling
+    boost = float(self.follow_law.P.get('acc_boost', 1.0))
+    try:
+      pers = int(sm['selfdriveState'].personality.raw)
+    except Exception:
+      pers = 1
+    if boost > 1.0 and pers == 0:
+      accel_max = min(accel_max * boost, max(accel_max, 2.0))
+    # acceleration allowed by the set speed (curves and speed limits arrive through v_cruise)
+    cruise_err = float(v_cruise) - v_ego
+    a_cap = min(accel_max, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN))
+    if self.mpc.source == LongitudinalPlanSource.cruise and cruise_err < 1.0:
+      # at or above the set speed the stock cruise plan decides
+      stock_cap = stock_a
+      slack = float(self.follow_law.P.get('cruise_slack', 0.0))
+      if slack > 0.0:
+        # ...but its solver also starts braking for a far lead while its source still reads 'cruise'. That reaction
+        # belongs to the law, so the stock plan may brake only this much harder than the set speed itself asks.
+        stock_cap = max(stock_a, max(FOLLOW_LAW_CRUISE_GAIN * cruise_err, FOLLOW_LAW_CRUISE_MIN) - slack)
+      a_cap = min(a_cap, stock_cap) if cruise_err > 0.0 else stock_cap
+    try:
+      t_follow = float(self.mpc.params[0, 4])
+    except Exception:
+      t_follow = float(get_T_FOLLOW(sm['selfdriveState'].personality))
+    a, stop, _ = self.follow_law.update(now_t, v_ego, leads, t_follow, float(accel_max),
+                                        a_cap=float(a_cap), a_prev=prev_a, mode=pers)
+    if early:
+      # not confirmed yet: light braking only; the law's own state follows what is really commanded
+      e_a = float(self.follow_law.P.get('early_a', -1.2)); e_j = float(self.follow_law.P.get('early_j', 1.2))
+      if vc:
+        # the camera's speed reading of the lead is collapsing: a standing car is being revealed, firmer braking is allowed
+        e_a = min(e_a, -float(self.follow_law.P.get('vc_cap', 2.5))); e_j = max(e_j, float(self.follow_law.P.get('vc_j', 3.5)))
+      a = max(float(a), min(e_a, float(prev_a)), float(prev_a) - e_j * self.dt)
+      self.follow_law.a_out = a
+    if both:
+      a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
+    self.follow_law_active = True
+    self._follow_law_last_out = a
+    return float(a), bool(stop)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
