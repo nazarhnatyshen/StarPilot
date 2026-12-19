@@ -174,6 +174,12 @@ class LongitudinalPlanner:
     self._follow_law_release_t = -1e9
     self._follow_law_last_out = 0.0
     self.follow_law_gap_offset = None  # m, taken off the measured lead distance ("gap_offset" in the JSON); None = the saved extra stopped gap
+    # E2E launch assist: "ea_*" keys of the law JSON; off (bit-identical) unless ea_on is set
+    self.e2e_assist = {}
+    self._ea_on = False; self._ea_t0 = 0.0; self._ea_out = 0.0; self._ea_fading = False; self._ea_gap_stand = None
+    self._ea_cand = (0.0, 0.0, 0.0, False, False)
+    self._el_law = False; self._el_fade = False; self._ea_follow = False
+    self.e2e_assist_active = False
     # Tesla: hold the true speed at which the car's own dash shows the set speed, learned per car (dash_speed.py)
     self.dash_speed = (tesla_dash_speed.DashSpeed(tesla_dash_speed.car_key(CP), now_s=clock_ns() * 1e-9)
                        if tesla_dash_speed.enabled(CP) else None)
@@ -692,6 +698,9 @@ class LongitudinalPlanner:
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    # the stock lead solver, the cruise bound and the model, as they entered the minimum (for the E2E launch assist)
+    self._ea_cand = (float(output_a_target_mpc), float(self.a_cruise), float(output_a_target_e2e),
+                     bool(output_should_stop_mpc), bool(output_should_stop_e2e))
 
     mpc_source = self.mpc.source
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -803,10 +812,12 @@ class LongitudinalPlanner:
           self._follow_law_params_mtime = mtime
           overrides = {}
           self.follow_law_gap_offset = None
+          self.e2e_assist = {}
           if mtime is not None:
             with open(FOLLOW_LAW_PARAMS) as f:
               loaded = json.load(f)
             overrides = {k: v for k, v in loaded.items() if k in self.follow_law.P}
+            self.e2e_assist = {k: v for k, v in loaded.items() if k.startswith('ea_') and type(v) in (int, float)}
             if type(loaded.get('gap_offset')) in (int, float) and 0.0 <= loaded['gap_offset'] <= 3.0:
               self.follow_law_gap_offset = float(loaded['gap_offset'])
           fresh = LeadFollow(overrides, dt=self.dt)
@@ -892,7 +903,12 @@ class LongitudinalPlanner:
       enabled and not experimental_mode and not inactive and
       any(l is not None for l in leads) and ((not forced and not handback) or both)
     )
-    if not use:
+    # Experimental mode: the law runs alongside only to help the car get going behind a lead that pulls away
+    assist = bool(enabled and experimental_mode and self.e2e_assist.get('ea_on', 0) and not inactive and
+                  any(l is not None for l in leads) and not forced and not handback)
+    if not assist:
+      self._ea_reset(now_t)
+    if not use and not assist:
       if self.follow_law_active:
         self._follow_law_release_t = now_t
       self.follow_law_active = False
@@ -939,11 +955,134 @@ class LongitudinalPlanner:
         e_a = min(e_a, -float(self.follow_law.P.get('vc_cap', 2.5))); e_j = max(e_j, float(self.follow_law.P.get('vc_j', 3.5)))
       a = max(float(a), min(e_a, float(prev_a)), float(prev_a) - e_j * self.dt)
       self.follow_law.a_out = a
+    if assist:
+      return self._e2e_assist_step(now_t, v_ego, float(a), bool(stop), float(stock_a), bool(stock_stop), radar.leadOne, extra_gap, t_follow)
     if both:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     self.follow_law_active = True
     self._follow_law_last_out = a
     return float(a), bool(stop)
+
+  def _ea_reset(self, now_t=None):
+    self._ea_on = False; self._ea_fading = False; self.e2e_assist_active = False; self._ea_follow = False
+    if self._el_law or self._el_fade:
+      self._el_law = False; self._el_fade = False
+      if now_t is not None:
+        self._follow_law_release_t = now_t    # the law let go (lead lost): the stock plan may not jump the acceleration up
+
+  def _e2e_low_step(self, now_t, v_ego, law_a, law_stop, stock_a, stock_stop, lead):
+    """Experimental mode, variant 'law below a speed': behind a radar lead below ea_in m/s (default ea_low; standstill,
+    launch, creep, crawl) the law takes over and drives until above ea_low + ea_hys, or until the lead is lost; otherwise
+    Experimental mode drives. Law -> model: the model's command is
+    reached at a limited rate both ways (ea_fade down, FOLLOW_LAW_HANDOFF_JERK up); a model braking harder than
+    ea_brake is passed at ea_fade_brk. Model -> law: the law starts from the published command (its own jerk limits)."""
+    E = self.e2e_assist
+    low = float(E['ea_low']); hys = float(E.get('ea_hys', 1.5))
+    radar_lead = bool(lead.present) and bool(lead.radar)
+    law_now = self._el_law
+    if law_now:
+      law_now = bool(lead.present) and v_ego <= low + hys
+    else:
+      # ea_in (default ea_low): the law takes over only below this speed, so the model keeps the approach braking
+      law_now = radar_lead and v_ego < float(E.get('ea_in', low))
+    prev = self._follow_law_last_out
+    if law_now:
+      self._el_law = True; self._el_fade = False
+      self._follow_law_last_out = float(law_a); self.e2e_assist_active = True
+      return float(law_a), bool(law_stop)
+    if self._el_law:
+      self._el_law = False; self._el_fade = True
+    if self._el_fade:
+      if stock_a >= prev:
+        out = min(stock_a, prev + FOLLOW_LAW_HANDOFF_JERK * self.dt)
+      else:
+        j = float(E.get('ea_fade_brk', 3.0)) if stock_a < float(E.get('ea_brake', -0.5)) else float(E.get('ea_fade', 1.0))
+        out = max(stock_a, prev - j * self.dt)
+      if abs(out - stock_a) < 1e-3 or stock_stop:
+        self._el_fade = False
+        out = stock_a
+      self._follow_law_last_out = float(out); self.e2e_assist_active = self._el_fade
+      return float(out), bool(stock_stop) if not self._el_fade else False
+    self.e2e_assist_active = False
+    self._follow_law_last_out = float(stock_a)
+    return stock_a, stock_stop
+
+  def _e2e_assist_step(self, now_t, v_ego, law_a, law_stop, stock_a, stock_stop, lead, extra_gap, t_follow):
+    """E2E launch assist. Behind a radar lead that pulls away while the car stands or crawls, the law's command is used when
+    it is higher than Experimental mode's, so the car gets going without waiting for the model; braking is never weakened
+    (the law's command bounds the assist from above, and any real braking request ends it at once). Hands back when the
+    stock/model command catches up, at a speed or time limit, or when the gap reaches what Experimental mode itself keeps,
+    fading down at a limited rate. Returns (a_target, should_stop)."""
+    E = self.e2e_assist
+    if float(E.get('ea_low', 0.0)) > 0.0:
+      return self._e2e_low_step(now_t, v_ego, law_a, law_stop, stock_a, stock_stop, lead)
+    mpc_a, cruise_a, e2e_a, mpc_stop, e2e_stop = self._ea_cand
+    present = bool(lead.present)
+    gap = float(lead.dRel) - extra_gap if present else math.inf
+    vl = float(lead.vLead) if present else 0.0
+    if v_ego < 0.3 and stock_stop and present:
+      self._ea_gap_stand = gap                     # the gap Experimental mode chose to stand at
+    if self._ea_follow:
+      # the assist got the car rolling and the lead stopped again: the stop is braked at least as firmly as the law brakes
+      if v_ego < 0.05 or not present or v_ego > float(E.get('ea_vmax', 5.0)):
+        self._ea_follow = False
+      else:
+        self.e2e_assist_active = True
+        return min(stock_a, law_a), bool(stock_stop or law_stop)
+    law_go = (not law_stop) and law_a > 0.0
+    pulling = present and bool(lead.radar) and vl - v_ego >= float(E.get('ea_dv', 0.3))
+    # what the assist may command now; with ea_mpc the stock lead solver stays a ceiling (only the model's lag is bypassed)
+    ceil = float(E.get('ea_cap', 2.0))
+    if E.get('ea_mpc', 0):
+      ceil = min(ceil, mpc_a if not mpc_stop else 0.0, cruise_a)
+    want = min(law_a, ceil) if law_go else -math.inf
+    # gap gate: accelerate beyond Experimental mode only while the gap is above what it keeps itself (+ margin)
+    gate_k = float(E.get('ea_gate', 0.0))
+    if gate_k > 0.0 and self._ea_gap_stand is not None:
+      g_des = self._ea_gap_stand + gate_k * t_follow * v_ego + float(E.get('ea_gm', 0.5))
+      if gap < g_des:
+        want = -math.inf
+    if not self._ea_on:
+      stand_only = bool(E.get('ea_stand', 0))
+      start = (law_go and pulling and v_ego < (0.3 if stand_only else float(E.get('ea_v', 5.0))) and vl >= float(E.get('ea_vl', 0.0)) and
+               want > stock_a + 0.05 and (stock_stop or stock_a < 0.3))
+      if start:
+        self._ea_on = True; self._ea_fading = False; self._ea_t0 = now_t; self._ea_out = max(stock_a, 0.0) if stock_stop else stock_a
+    if not self._ea_on:
+      self.e2e_assist_active = False
+      return stock_a, stock_stop
+    dur = now_t - self._ea_t0
+    brake = (law_stop or law_a < float(E.get('ea_brake', -0.3)) or (not stock_stop and stock_a < float(E.get('ea_brake', -0.3))) or
+             not present)
+    if brake:
+      self._ea_reset()
+      if E.get('ea_follow', 0) and present and v_ego >= 0.05:
+        self._ea_follow = True
+        self.e2e_assist_active = True
+        return min(stock_a, law_a), bool(stock_stop or law_stop)
+      return stock_a, stock_stop
+    caught = not stock_stop and stock_a >= self._ea_out - 0.05 and dur > 0.2
+    over = v_ego > float(E.get('ea_vmax', 5.0)) or dur > float(E.get('ea_t', 6.0))
+    if caught or over or want == -math.inf:
+      self._ea_fading = True
+    if self._ea_fading:
+      j = float(E.get('ea_fade', 1.0))
+      out = self._ea_out - j * self.dt if j > 0.0 else -math.inf
+      out = min(out, law_a)                        # never more than the law itself wants
+      if (out <= stock_a and not stock_stop) or (out <= 0.0 and stock_stop):
+        self._ea_reset()
+        if float(E.get('ea_follow', 0)) >= 2 and present and v_ego >= 0.05:
+          # after any assisted launch, until the car stands again or passes ea_vmax: the law's braking is a floor
+          self._ea_follow = True
+          return min(stock_a, law_a), bool(stock_stop or law_stop)
+        return stock_a, stock_stop
+      out = max(out, stock_a if not stock_stop else -math.inf)
+    else:
+      j_up = float(E.get('ea_jup', 99.0))
+      out = max(stock_a if not stock_stop else -math.inf, min(want, self._ea_out + j_up * self.dt))
+    self._ea_out = out
+    self.e2e_assist_active = True
+    return float(out), False
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
