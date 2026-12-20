@@ -135,5 +135,8 @@
  "rel_s1": 0.6,
  "rel_sj": 4.5,
  "track_t": 0.5,
- "gap_offset": 0.2
+ "gap_offset": 0.2,
+ "nl_stop": 4,
+ "nl_on": 0.3,
+ "nl_k": 1.3
 }

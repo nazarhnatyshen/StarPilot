@@ -139,6 +139,22 @@ DEFAULTS = dict(
   # StarPilot 7.x has no lead confirmation flag; the planner hook can emulate the one the law was tuned with (4a553da9 trackingLead
   # came about 0.5 s after a lead appeared): a lead seen for less than track_t s gets only the early light braking. 0 = hand over at once.
   track_t=0.0,
+  # B (redlight/, offline): stop for a red light / stop sign with no lead from Scarab's plan. 0 = off (identical to the port).
+  nl_stop=0,         # 1 = model action while the plan speed reaches ~0; 2 = min(action, stop-distance guidance); 3 = guidance only;
+                     # 4 = model action x nl_k while the plan is short (end of plan < v * nl_T, as CEM's stop-light test) or reaches ~0
+  nl_v_end=1.0,      # m/s: a stop is predicted when the plan speed falls below this within the horizon
+  nl_rel=2.5,        # m/s: ...and is no longer predicted when the whole plan stays above this (hysteresis)
+  nl_on=0.6,         # m/s2: guidance demand that starts the stop (modes 2/3); mode 1 starts when the action is below -nl_on
+  nl_k=1.0,          # gain on the constant-deceleration demand v^2 / 2 (d_stop - margin)
+  nl_margin=2.0,     # m kept short of the plan's stop point
+  nl_vmax=25.0,      # m/s: not above this speed
+  nl_lead_prob=0.5,  # model lead probability that counts as a lead
+  nl_off_t=0.3,      # s the stop must be absent before letting go
+  nl_jerk=2.5,       # m/s3: entry slew of the stop command
+  nl_amin=-3.0,      # m/s2 floor of the stop command
+  nl_T=7.7,          # s: mode 4 plan-length test (CEM 'model stop time')
+  nl_hold_lead=0,    # mode 4: 1 = once standing for a light, keep holding when a radar lead appears (delays queue launches: keep 0)
+  nl_go=0.1,         # m/s2: mode 4 lets go when the model action stays above this for nl_off_t
   cruise_slack=0.0,                  # m/s2 (read by the planner hook): at the set speed the stock plan may brake at most this much harder than the set speed asks (0 = stock decides, as before)
   g_on0_vis=0.0, g_on1_vis=0.0,      # m/s2: stop-guidance thresholds for a camera-only lead (0 = the same as for a radar lead)
   # camera speed collapse: a standing car that only the camera sees is first reported as moving, and its speed reading then

@@ -37,3 +37,23 @@ Port of the own lead-following law (final17m, road-tested on StarPilot `4a553da9
   minimum gap unchanged (median 0.00 m).
 - 241-episode library, gate min gap / worst TTC (bars 2.84 m / 1.91 s): aggressive 2.91 / 2.04, standard 2.96 / 2.06,
   relaxed 2.98 / 2.07 (final17m on 4a553da9: 2.92 / 2.07, 2.95 / 2.09, 2.99 / 2.08; stock 7.1 with the same settings: 2.34 / 1.86).
+
+## No-lead stops (add-on B, on the car since 2026-12-20)
+
+With `nl_stop 4` in the JSON the planner hook also stops for a red light or stop sign when there is no lead: while the
+model's plan is short (end of plan < v x 7.7 s) and its action brakes, the command is 1.3 x the model action (floor -3.0,
+below 25 m/s); standing, it holds until the model says go. A radar lead ends it at once and the law takes over. It is
+skipped in Experimental mode. Without `nl_stop` the code is identical to the plain port. Lead following is unchanged
+(241-episode gate identical in all three modes). Offline figures on 19 real stops: half of the speed drop 0.4 s later
+than the driver, 8 of 19 more than 1 s late, peak -1.7 m/s2. The driver must stay ready to brake at every light.
+
+`follow_law/follow_law.json` is what the car runs (`/data/follow_law.json`). `follow_law_h10.json` and `follow_law_gs4.json`
+are the Experimental launch-assist settings driven on 2026-12-18; that planner variant is in the history (commit before this one).
+
+## Workflow
+
+The car tracks this branch. Every change is committed here first and the device pulls it (Software > check for update,
+or git over ssh). After editing files run `python3 openpilot/common/prebuilt_manifest.py .` and commit `prebuilt.json`
+with the change, otherwise the device's updater refuses the revision. New StarPilot releases are merged into this branch,
+re-gated in replay, then pulled by the device.
+
