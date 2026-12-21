@@ -153,7 +153,14 @@ DEFAULTS = dict(
   nl_jerk=2.5,       # m/s3: entry slew of the stop command
   nl_amin=-3.0,      # m/s2 floor of the stop command
   nl_T=7.7,          # s: mode 4 plan-length test (CEM 'model stop time')
-  nl_hold_lead=0,    # mode 4: 1 = once standing for a light, keep holding when a radar lead appears (delays queue launches: keep 0)
+  nl_hold_lead=0,    # mode 4, standing for a light and a radar lead appears: 0 = the law takes over at once, 1 = keep holding (delays queue
+                     # launches), 2 = keep holding unless that lead is close and pulling away (a queue lead: nl_hold_d, nl_hold_v)
+  nl_hold_d=10.0,    # m: nl_hold_lead 2 - a lead nearer than this...
+  nl_hold_v=1.0,     # m/s: ...and faster than this ends the hold (cross traffic reads ~0 m/s or is farther away)
+  nl_stand=0,        # mode 4: 1 = the hold may also begin at standstill (no lead, model not saying go), e.g. when Enhanced Stop lets go after 2 s,
+  nl_stand_free=2.0, # s: ...but only if no lead was present for this long before the car came to rest (first in line, not a queue with radar dropouts)
+  nl_sign_t=0.0,     # s: a camera STOP sign seen this recently makes the standing hold wait for the driver (gas); 0 = off
+  nl_sign_conf=0.8,  # confidence of the camera STOP detection that counts
   nl_go=0.1,         # m/s2: mode 4 lets go when the model action stays above this for nl_off_t
   cruise_slack=0.0,                  # m/s2 (read by the planner hook): at the set speed the stock plan may brake at most this much harder than the set speed asks (0 = stock decides, as before)
   g_on0_vis=0.0, g_on1_vis=0.0,      # m/s2: stop-guidance thresholds for a camera-only lead (0 = the same as for a radar lead)

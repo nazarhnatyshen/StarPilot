@@ -47,6 +47,24 @@ skipped in Experimental mode. Without `nl_stop` the code is identical to the pla
 (241-episode gate identical in all three modes). Offline figures on 19 real stops: half of the speed drop 0.4 s later
 than the driver, 8 of 19 more than 1 s late, peak -1.7 m/s2. The driver must stay ready to brake at every light.
 
+### Standing hold (branch `stand-hold`, 2026-12-20, not on the car until merged)
+
+First drive with B (routes c0-c5): StarPilot's Enhanced Stop (`ForceStops`) took the no-lead stops, held 2 s (its limit for a
+stop it did not classify as a sign), let go, and the Chill cruise plan pulled away on red. B could not catch it: it only started
+while moving, and a radar "lead" (cross traffic reads as a standing car 10-25 m ahead) ended it. Three JSON keys fix that:
+- `nl_stand 1`: B may begin at standstill (no lead, model not saying go), so it takes over when Enhanced Stop lets go;
+  only when no lead was present for `nl_stand_free` (2 s) before the car came to rest (first in line, not a queue);
+- `nl_hold_lead 2`: standing for a light, a lead that appears ends the hold only if it is nearer than `nl_hold_d` (10 m) and
+  faster than `nl_hold_v` (1 m/s), i.e. a queue lead pulling away; cross traffic does not;
+- `nl_sign_t 8`: a camera STOP sign (confidence >= `nl_sign_conf` 0.8) seen in the last 8 s makes the hold wait for the gas
+  pedal, because at a sign the model says go while cross traffic is still passing.
+Defaults are off (0), so the code is identical to the installed one without these keys. Tested on 37 real no-lead standstills
+of the 7.1 drives, labelled from video (28 lights, 3 signs, 6 other), with the real planner code on the logged model, radar
+and sign-reader messages: 27 of 28 lights held until the model's go (12 of 13 releases checked green on video, 0-1.4 s before
+the driver moved) or until the driver went; today's code holds none of them once Enhanced Stop lets go. 241-episode gate:
+commands identical in all three modes; 166 real queue launches: 2 changed (+0.2 s, +0.45 s). See `dash/sp71/estop` on the
+laptop and RESULTS Addendum 47.
+
 `follow_law/follow_law.json` is what the car runs (`/data/follow_law.json`). `follow_law_h10.json` and `follow_law_gs4.json`
 are the Experimental launch-assist settings driven on 2026-12-18; that planner variant is in the history (commit before this one).
 

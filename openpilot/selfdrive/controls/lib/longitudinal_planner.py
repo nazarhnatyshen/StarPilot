@@ -856,14 +856,51 @@ class LongitudinalPlanner:
     return now_t - self._follow_law_seen_t >= track_t
 
   def _nl_reset(self):
-    self._nl_on = False; self._nl_off_t = None; self._nl_out = None; self.nl_dbg = 0.0
+    self._nl_on = False; self._nl_off_t = None; self._nl_out = None; self.nl_dbg = 0.0; self._nl_sign_latch = False
+
+  def _nl_holding(self, v_ego, leads_raw):
+    """B is standing for a light and a radar lead shows up: keep the hold? (nl_hold_lead 1 = always, 2 = unless a close lead pulls away)"""
+    P = self.follow_law.P
+    hl = int(P.get('nl_hold_lead', 0))
+    if not (int(P.get('nl_stop', 0)) == 4 and getattr(self, '_nl_on', False) and v_ego < 0.3 and hl > 0):
+      return False
+    if hl >= 2:
+      for l in leads_raw:
+        if l.present and float(l.dRel) < float(P.get('nl_hold_d', 10.0)) and float(l.vLead) >= float(P.get('nl_hold_v', 1.0)):
+          return False
+    return True
+
+  def _nl_sign_feed(self, sm, now_t, v_ego=None, leads_raw=()):
+    """Every cycle, also while B is off: when the car last moved, when a lead was last there while it moved (nl_stand_free),
+    and when the camera sign reader last saw a STOP sign."""
+    P = self.follow_law.P
+    if v_ego is not None and v_ego >= 0.3:
+      self._nl_moving_t = now_t
+      if any(bool(l.present) for l in leads_raw):
+        self._nl_lead_mov_t = now_t
+    if float(P.get('nl_sign_t', 0)) <= 0:
+      return
+    try:
+      mono = int(sm.logMonoTime['slcVisionObservation'])
+      if mono <= 0 or mono == getattr(self, '_nl_sign_mono', 0):
+        return
+      self._nl_sign_mono = mono
+      signs = sm['slcVisionObservation'].vision.stopSigns
+      if str(signs.status) == 'valid' and any(float(d.confidence) >= float(P.get('nl_sign_conf', 0.8)) for d in signs.detections):
+        self._nl_sign_seen_t = now_t
+    except Exception:
+      return
+
+  def _nl_sign_recent(self, now_t):
+    t = float(self.follow_law.P.get('nl_sign_t', 0))
+    return bool(t > 0 and now_t - getattr(self, '_nl_sign_seen_t', -1e9) <= t)
 
   def _nolead_stop(self, sm, now_t, v_ego, prev_a, leads_raw):
     """B: (a, stop) when the model predicts a stop and there is no lead of any kind, else None (caller resets)."""
     P = self.follow_law.P
     mode = int(P.get('nl_stop', 0))
     # Standing for a light, a lead that shows up (cross traffic, a car pulling in) must not release the hold (nl_hold_lead).
-    holding = bool(mode == 4 and getattr(self, '_nl_on', False) and v_ego < 0.3 and float(P.get('nl_hold_lead', 0)) > 0)
+    holding = self._nl_holding(v_ego, leads_raw)
     if mode <= 0 or (any(bool(l.present) for l in leads_raw) and not holding):
       return None
     md = sm['modelV2']
@@ -884,11 +921,18 @@ class LongitudinalPlanner:
     a_guid = max(a_req, float(P['nl_amin']))
     if mode == 4:
       short = bool(px[-1] < v_ego * float(P['nl_T'])) or predicted
+      go = bool(a_model > float(P['nl_go']) and not m_stop)
       if not getattr(self, '_nl_on', False):
-        if not (short and v_ego <= float(P['nl_vmax']) and v_ego > 0.5 and a_model <= -float(P['nl_on'])):
+        # nl_stand: already standing with no lead and the model not saying go (Enhanced Stop let go after its 2 s, or engaged at a light)
+        stand = bool(float(P.get('nl_stand', 0)) > 0 and v_ego < 0.3 and not go and
+                     getattr(self, '_nl_moving_t', -1e9) - getattr(self, '_nl_lead_mov_t', -1e9) >= float(P.get('nl_stand_free', 2.0)))
+        if not stand and not (short and v_ego <= float(P['nl_vmax']) and v_ego > 0.5 and a_model <= -float(P['nl_on'])):
           return None
-        self._nl_on = True; self._nl_off_t = None; self._nl_out = float(prev_a)
-      elif (a_model > float(P['nl_go']) and not m_stop) if v_ego < 0.3 else (a_model > float(P['nl_go']) or not short):
+        self._nl_on = True; self._nl_off_t = None; self._nl_out = min(float(prev_a), 0.0) if stand else float(prev_a)
+      elif v_ego < 0.3 and (getattr(self, '_nl_sign_latch', False) or self._nl_sign_recent(now_t)):
+        # a STOP sign was just seen: the model's go is not enough, the driver's gas releases (it makes the plan inactive)
+        self._nl_off_t = None; self._nl_sign_latch = True
+      elif go if v_ego < 0.3 else (a_model > float(P['nl_go']) or not short):
         # standing: only the model's own go (stop bit off and positive action) lets go; moving: go or a long plan again
         self._nl_off_t = now_t if self._nl_off_t is None else self._nl_off_t
         if now_t - self._nl_off_t >= float(P['nl_off_t']):
@@ -940,6 +984,7 @@ class LongitudinalPlanner:
     vc = enabled and self.follow_law.cam_feed(now_t, v_ego, [
       (max(float(l.dRel) - extra_gap, 0.0), float(l.vLead), float(l.aLeadK), int(bool(l.radar)), float(getattr(l, 'modelProb', 0.0)))
       if l.present else None for l in leads_raw])
+    self._nl_sign_feed(sm, now_t, v_ego, leads_raw)
     early = False
     tracked = self._follow_law_tracking(leads_raw, now_t)
     if not tracked:
@@ -1018,7 +1063,7 @@ class LongitudinalPlanner:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     # B: a lead appeared while B holds the car for a light -> keep the hold (min); otherwise B is off whenever the law follows a lead
     nl = None
-    if getattr(self, '_nl_on', False) and v_ego < 0.3 and float(self.follow_law.P.get('nl_hold_lead', 0)) > 0 and not experimental_mode and not forced:
+    if self._nl_holding(v_ego, leads_raw) and not experimental_mode and not forced:
       nl = self._nolead_stop(sm, now_t, v_ego, prev_a, leads_raw)
     if nl is None:
       if getattr(self, '_nl_on', False):
