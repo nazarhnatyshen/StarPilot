@@ -858,6 +858,32 @@ class LongitudinalPlanner:
   def _nl_reset(self):
     self._nl_on = False; self._nl_off_t = None; self._nl_out = None; self.nl_dbg = 0.0; self._nl_sign_latch = False
 
+  def _nl_lead_clear(self, sm, leads):
+    """True when no lead can explain the model's stop: its plan ends at least nl_rel_m short of where every lead could stop
+    (dRel + v^2 / (2 nl_rel_a)). A car already past the light or crossing behind it is such a lead. leads: (dRel, vLead)."""
+    P = self.follow_law.P
+    margin = float(P.get('nl_rel_m', 0.0))
+    if margin <= 0.0 or int(P.get('nl_stop', 0)) != 4:
+      return False
+    try:
+      px = sm['modelV2'].position.x
+      end = float(px[-1]) if len(px) == ModelConstants.IDX_N else math.inf
+    except Exception:
+      return False
+    if not math.isfinite(end):
+      return False
+    a = max(float(P.get('nl_rel_a', 3.0)), 0.5)
+    return all(math.isfinite(d) and math.isfinite(v) and end + margin < d + max(v, 0.0) ** 2 / (2.0 * a) for d, v in leads)
+
+  def _nl_no_lead(self, sm, leads_raw):
+    """No radar lead, or (nl_rel_m) only leads beyond the model's stop for 3 cycles in a row."""
+    present = [(float(l.dRel), float(l.vLead)) for l in leads_raw if l.present]
+    if not present:
+      self._nl_clear_n = 0
+      return True
+    self._nl_clear_n = getattr(self, '_nl_clear_n', 0) + 1 if self._nl_lead_clear(sm, present) else 0
+    return self._nl_clear_n >= 3
+
   def _nl_holding(self, v_ego, leads_raw):
     """B is standing for a light and a radar lead shows up: keep the hold? (nl_hold_lead 1 = always, 2 = unless a close lead pulls away)"""
     P = self.follow_law.P
@@ -876,7 +902,7 @@ class LongitudinalPlanner:
     P = self.follow_law.P
     if v_ego is not None and v_ego >= 0.3:
       self._nl_moving_t = now_t
-      if any(bool(l.present) for l in leads_raw):
+      if any(bool(l.present) for l in leads_raw) and not self._nl_lead_clear(sm, [(float(l.dRel), float(l.vLead)) for l in leads_raw if l.present]):
         self._nl_lead_mov_t = now_t
     if float(P.get('nl_sign_t', 0)) <= 0:
       return
@@ -901,12 +927,13 @@ class LongitudinalPlanner:
     mode = int(P.get('nl_stop', 0))
     # Standing for a light, a lead that shows up (cross traffic, a car pulling in) must not release the hold (nl_hold_lead).
     holding = self._nl_holding(v_ego, leads_raw)
-    if mode <= 0 or (any(bool(l.present) for l in leads_raw) and not holding):
+    if mode <= 0 or (not self._nl_no_lead(sm, leads_raw) and not holding):
       return None
     md = sm['modelV2']
     try:
       if len(md.leadsV3) and float(md.leadsV3[0].prob) >= float(P['nl_lead_prob']) and not getattr(self, '_nl_on', False):
-        return None
+        if not self._nl_lead_clear(sm, [(float(md.leadsV3[0].x[0]), float(md.leadsV3[0].v[0]))]):
+          return None
       vx = np.asarray(md.velocity.x, dtype=float); px = np.asarray(md.position.x, dtype=float)
       a_model = float(md.action.desiredAcceleration); m_stop = bool(md.action.shouldStop)
     except Exception:
@@ -922,6 +949,9 @@ class LongitudinalPlanner:
     if mode == 4:
       short = bool(px[-1] < v_ego * float(P['nl_T'])) or predicted
       go = bool(a_model > float(P['nl_go']) and not m_stop)
+      if float(P.get('nl_go_px', 0.0)) > 0.0 and v_ego < 0.3:
+        # standing: a plan that already runs through the junction is the model's go, a little before its stop bit clears
+        go = go or bool(px[-1] > float(P['nl_go_px']) and a_model > 0.0)
       if not getattr(self, '_nl_on', False):
         # nl_stand: already standing with no lead and the model not saying go (Enhanced Stop let go after its 2 s, or engaged at a light)
         stand = bool(float(P.get('nl_stand', 0)) > 0 and v_ego < 0.3 and not go and
@@ -997,6 +1027,8 @@ class LongitudinalPlanner:
     # While StarPilot is forcing a stop (red light, stop sign) the stock plan used to drive alone, also behind a queue.
     # With forced_min the law keeps running there and the harder of the two brakings is used.
     forced_min = bool(self.follow_law.P.get('forced_min', 0))
+    # nl_forced: B also runs beside StarPilot's forced stop. It can only add braking there, and its hold is already on when that stop lets go.
+    nl_forced = bool(self.follow_law.P.get('nl_forced', 0))
     lead_sources = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
     handback = bool(stock_stop and self.mpc.source not in lead_sources and radar.leadOne.present and
                     float(radar.leadOne.dRel) - extra_gap > max(FOLLOW_LAW_HANDBACK_GAP, FOLLOW_LAW_HANDBACK_T * v_ego))
@@ -1016,7 +1048,7 @@ class LongitudinalPlanner:
         out = min(out, self._follow_law_last_out + FOLLOW_LAW_HANDOFF_JERK * self.dt)
       stop_out = stock_stop
       # B: no radar and no model lead at all -> the model's stop (red light, stop sign) may lower the command; never raises it
-      nl = self._nolead_stop(sm, now_t, v_ego, prev_a, leads_raw) if (enabled and not experimental_mode and not inactive and not forced) else None
+      nl = self._nolead_stop(sm, now_t, v_ego, prev_a, leads_raw) if (enabled and not experimental_mode and not inactive and (not forced or nl_forced)) else None
       if nl is None:
         self._nl_reset()
       else:
@@ -1063,7 +1095,8 @@ class LongitudinalPlanner:
       a = min(float(a), float(stock_a)); stop = bool(stop or stock_stop)
     # B: a lead appeared while B holds the car for a light -> keep the hold (min); otherwise B is off whenever the law follows a lead
     nl = None
-    if self._nl_holding(v_ego, leads_raw) and not experimental_mode and not forced:
+    if ((self._nl_holding(v_ego, leads_raw) or float(self.follow_law.P.get('nl_rel_m', 0.0)) > 0.0) and
+        not experimental_mode and (not forced or nl_forced)):
       nl = self._nolead_stop(sm, now_t, v_ego, prev_a, leads_raw)
     if nl is None:
       if getattr(self, '_nl_on', False):

@@ -161,6 +161,10 @@ DEFAULTS = dict(
   nl_stand_free=2.0, # s: ...but only if no lead was present for this long before the car came to rest (first in line, not a queue with radar dropouts)
   nl_sign_t=0.0,     # s: a camera STOP sign seen this recently makes the standing hold wait for the driver (gas); 0 = off
   nl_sign_conf=0.8,  # confidence of the camera STOP detection that counts
+  nl_rel_m=0.0,      # m: > 0 = a lead that could stop only this far beyond the end of the model's plan does not switch B off (car already past the light, cross traffic); 0 = any lead does
+  nl_rel_a=3.0,      # m/s2: braking assumed for that lead
+  nl_forced=0,       # 1 = B also runs (as a minimum) while StarPilot forces a stop, so the model's harder braking and the hold are not lost
+  nl_go_px=0.0,      # m: > 0 = standing, a model plan longer than this with a positive action is a go as well
   nl_go=0.1,         # m/s2: mode 4 lets go when the model action stays above this for nl_off_t
   cruise_slack=0.0,                  # m/s2 (read by the planner hook): at the set speed the stock plan may brake at most this much harder than the set speed asks (0 = stock decides, as before)
   g_on0_vis=0.0, g_on1_vis=0.0,      # m/s2: stop-guidance thresholds for a camera-only lead (0 = the same as for a radar lead)
