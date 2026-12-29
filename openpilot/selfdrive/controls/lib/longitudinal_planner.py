@@ -950,8 +950,8 @@ class LongitudinalPlanner:
       short = bool(px[-1] < v_ego * float(P['nl_T'])) or predicted
       go = bool(a_model > float(P['nl_go']) and not m_stop)
       if float(P.get('nl_go_px', 0.0)) > 0.0 and v_ego < 0.3:
-        # standing: a plan that already runs through the junction is the model's go, a little before its stop bit clears
-        go = go or bool(px[-1] > float(P['nl_go_px']) and a_model > 0.0)
+        # standing: the go is a plan through the junction with a clear positive action; the stop bit flickers on red and clears late on green
+        go = bool(px[-1] > float(P['nl_go_px']) and a_model > float(P['nl_go_a']))
       if not getattr(self, '_nl_on', False):
         # nl_stand: already standing with no lead and the model not saying go (Enhanced Stop let go after its 2 s, or engaged at a light)
         stand = bool(float(P.get('nl_stand', 0)) > 0 and v_ego < 0.3 and not go and
@@ -965,7 +965,7 @@ class LongitudinalPlanner:
       elif go if v_ego < 0.3 else (a_model > float(P['nl_go']) or not short):
         # standing: only the model's own go (stop bit off and positive action) lets go; moving: go or a long plan again
         self._nl_off_t = now_t if self._nl_off_t is None else self._nl_off_t
-        if now_t - self._nl_off_t >= float(P['nl_off_t']):
+        if now_t - self._nl_off_t >= float(P['nl_go_t'] if float(P.get('nl_go_px', 0.0)) > 0.0 and v_ego < 0.3 else P['nl_off_t']) - 1e-3:
           return None
       else:
         self._nl_off_t = None
